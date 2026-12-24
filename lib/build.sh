@@ -94,7 +94,8 @@ build_image() {
     archive="${OUTPUT_DIR_ABS}/images/defsiem-${VERSION}-${arch}.oci.tar"
     log_info "Phase: container image ${tag}..."
     mkdir -p "${OUTPUT_DIR_ABS}/images"
-    ${CONTAINER_RUNTIME} build --pull=missing --network "${BUILD_NETWORK}" \
+    # No --network here: `podman build` takes buildah network modes (private/host/none), not "bridge".
+    ${CONTAINER_RUNTIME} build --pull=missing \
         --build-arg SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH}" -t "${tag}" -f "${BASE_DIR}/Containerfile" "${BASE_DIR}"
     ${CONTAINER_RUNTIME} run --rm "${tag}" --version
     rm -f "${archive}"

@@ -114,6 +114,45 @@ jobs:
             echo "::endgroup::"
           done
 
+  image:
+    name: Container image (podman)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Prerequisites
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq podman jq
+      - name: Build, run and save the image through the build suite
+        run: sudo -E ./defsiem_build.sh --target image
+      - name: Image runs as non-root and serves the CLI
+        run: |
+          v="$(./defsiem_build.sh --version)"
+          test "$(sudo podman run --rm --entrypoint id "defsiem:${v}" -u)" = "10001"
+          sudo podman run --rm "defsiem:${v}" rules validate | tail -1
+
+  k8s-e2e:
+    name: Geo-HA E2E (kind on Podman)
+    # Heavy (~6 JVMs): runs on feature branches and manual runs; releases run it again.
+    if: startsWith(github.ref, 'refs/heads/feature/') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      KIND_VERSION: v0.33.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Prerequisites (podman, kind, kubectl, jq)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq podman jq
+          if ! command -v kind >/dev/null; then
+            curl -sSfLo kind "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+            sudo install -m 0755 kind /usr/local/bin/kind
+          fi
+          kubectl version --client
+          sudo sysctl -w vm.max_map_count=262144
+          free -g
+      - name: E2E
+        run: sudo -E ./defsiem_build.sh --target smoke
+
   security:
     name: Secret and IaC scanning
     runs-on: ubuntu-24.04
