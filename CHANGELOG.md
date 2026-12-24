@@ -27,12 +27,14 @@ All notable changes to this project are documented here. The format follows
 - `defsiem server alerts` CLI; Windows CI job running pytest with the real Event Log API, PSScriptAnalyzer
   and a service E2E with real 4625/7045 events; Windows package in the release pipeline.
 - docs/windows.md (collection, rules, audit policy, install, operations).
+- Service installs logged twice by Windows (System 7045 + Security 4697) raise a single alert.
 
 ### Fixed
 - Admin CLI commands (`server agents`, `server token`, ...) reset the live server's agent connection
   state in the shared database; connection state is now owned by the running server only.
 - Revocation performed out-of-band (CLI) is now enforced on a live agent session at its next batch.
 - Artifact collection for signing aborted under `set -e` when an artifact directory was absent.
+- Alert summaries render missing fields as `-` instead of `?`.
 
 
 ## [1.0.0] - 2026-12-24

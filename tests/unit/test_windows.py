@@ -88,6 +88,23 @@ def test_brute_force_then_success_and_spraying(engine):
     assert {"DS-WIN-1004", "DS-WIN-1006"} <= ids
 
 
+def test_service_install_seen_twice_alerts_once(engine):
+    sys_ev = evt(7045, {"ServiceName": "dupsvc", "ImagePath": "cmd.exe /c whoami", "StartType": "demand start",
+                        "AccountName": "LocalSystem"}, channel="System", provider="Service Control Manager", record=77)
+    sec_ev = evt(4697, {"ServiceName": "dupsvc", "ServiceFileName": "cmd.exe /c whoami",
+                        "SubjectUserName": "admin", "SubjectDomainName": "CORP"}, record=78)
+    first, second = fired(engine, sys_ev), fired(engine, sec_ev)
+    assert {"DS-WIN-4001", "DS-WIN-4003"} <= first
+    assert not ({"DS-WIN-4001", "DS-WIN-4003"} & second)
+
+
+def test_loopback_source_is_kept_and_summary_has_no_placeholders(engine):
+    alerts = engine.process(decode(logon_failure("ghost", "127.0.0.1", "0xc0000064"), {"format": "windows_xml"}))
+    a = next(x for x in alerts if x["rule"]["id"] == "DS-WIN-1001")
+    assert a["source"]["ip"] == "127.0.0.1"
+    assert "?" not in a["rule"]["summary"] and "ghost" in a["rule"]["summary"]
+
+
 def test_rdp_from_inside_is_not_boundary_alert(engine):
     assert "DS-WIN-1006" not in fired(engine, logon_success("alice", "10.20.30.40"))
 

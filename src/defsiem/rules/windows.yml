@@ -6,7 +6,7 @@
   level: 5
   groups: [windows, authentication, authentication_failed]
   mitre: {tactics: [TA0006], techniques: [T1110]}
-  summary: "Windows logon failure for {user.domain}\\{user.name} on {host.hostname} from {source.ip} ({winlog.logon.failure.reason})"
+  summary: "Windows logon failure for {user.name} on {host.hostname} from {source.ip} ({winlog.logon.failure.reason})"
   match:
     all:
       - {field: event.module, equals: windows}
@@ -46,7 +46,7 @@
   level: 13
   groups: [windows, authentication, compromise]
   mitre: {tactics: [TA0006, TA0001], techniques: [T1110, T1078]}
-  summary: "{user.domain}\\{user.name} logged on to {host.hostname} from {source.ip} after brute force"
+  summary: "{user.name} logged on to {host.hostname} from {source.ip} after brute force"
   sequence:
     within: 15m
     by: [source.ip]
@@ -130,7 +130,7 @@
   level: 8
   groups: [windows, iam, persistence]
   mitre: {tactics: [TA0003], techniques: [T1136]}
-  summary: "Account {user.target.domain}\\{user.target.name} created by {user.name}"
+  summary: "Account {user.target.name} created by {user.name}"
   match:
     all:
       - {field: event.module, equals: windows}
@@ -202,6 +202,8 @@
   groups: [windows, persistence]
   mitre: {tactics: [TA0003, TA0004], techniques: [T1543.003]}
   summary: "Service '{service.name}' installed on {host.hostname}: {service.file}"
+  suppress: 2m                         # System 7045 and Security 4697 describe the same install
+  suppress_by: [host.hostname, service.name]
   match:
     all:
       - {field: event.module, equals: windows}
@@ -226,6 +228,8 @@
   groups: [windows, persistence, lateral_movement]
   mitre: {tactics: [TA0003, TA0008], techniques: [T1543.003, T1569.002]}
   summary: "Suspicious service '{service.name}': {service.file}"
+  suppress: 2m
+  suppress_by: [host.hostname, service.name]
   match:
     all:
       - {field: event.action, equals: service_installed}

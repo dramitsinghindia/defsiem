@@ -237,7 +237,7 @@ def _security(eid: str, g, d: Dict[str, str]) -> Dict[str, Any]:
             "event.action": "logged_in" if eid == "4624" else "logon_failed",
             "event.outcome": "success" if eid == "4624" else "failure",
             "user.name": g("TargetUserName"), "user.domain": g("TargetDomainName"),
-            "source.ip": g("IpAddress") if g("IpAddress") not in ("::1", "127.0.0.1") else None,
+            "source.ip": g("IpAddress"),
             "source.port": g("IpPort") if g("IpPort") != "0" else None,
             "source.domain": g("WorkstationName"),
             "winlog.logon.type": LOGON_TYPES.get(logon_type or "", logon_type),

@@ -291,5 +291,5 @@ def load_rules(paths: Iterable[str], intel: IntelStore) -> List[Rule]:
 def field_template(template: str, event: Event) -> str:
     def repl(m: "re.Match") -> str:
         val = get_field(event, m.group(1))
-        return "?" if val is None else str(val)
+        return "-" if val is None or val == "" else str(val)
     return re.sub(r"\{([A-Za-z0-9_.@-]+)\}", repl, template)

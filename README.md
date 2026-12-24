@@ -120,7 +120,7 @@ packaging/            Linux offline installer, systemd units, Windows package + 
 Containerfile         server/agent OCI image
 deploy/k8s/           Kustomize: OpenSearch DC/DR, DefSIEM server + agent, production overlays
 lib/                  build, SBOM, signing, OpenSearch site setup, kind E2E
-tests/unit/           pytest (69 tests incl. real mTLS end-to-end and the real Windows Event Log API on Windows)
+tests/unit/           pytest (71 tests incl. real mTLS end-to-end and the real Windows Event Log API on Windows)
 tests/windows/        Windows service E2E (real 4625/7045 events -> detections)
 tests/                build-suite and Kubernetes architecture conformance tests
 docs/                 architecture, rules, air-gap, operations
