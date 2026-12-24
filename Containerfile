@@ -19,6 +19,8 @@ LABEL org.opencontainers.image.title="DefSIEM" \
       org.opencontainers.image.description="Security information and event management for closed and air-gapped networks" \
       org.opencontainers.image.source="https://github.com/dramitsinghindia/defsiem" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
+# Pick up OS security fixes published after the base image was built.
+RUN apt-get update -qq && apt-get upgrade -y -qq && rm -rf /var/lib/apt/lists/*
 RUN groupadd -g 10001 defsiem \
  && useradd -u 10001 -g 10001 -d /var/lib/defsiem -s /usr/sbin/nologin -M defsiem \
  && install -d -o 10001 -g 10001 -m 0750 /var/lib/defsiem /var/lib/defsiem-agent /var/defsiem/logs /etc/defsiem

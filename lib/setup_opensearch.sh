@@ -34,6 +34,10 @@ sos_warn() {
 }
 sos_die() {
     printf '[ERROR] %s - [setup_opensearch] %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "$*" >&2
+    if [[ -n "${GITHUB_ACTIONS:-}" ]]; then
+        local msg="$*"
+        echo "::error title=setup_opensearch::${msg//$'\n'/%0A}"
+    fi
     exit 1
 }
 

@@ -589,7 +589,26 @@ _qa_collect_diagnostics() {
             done
         done < <(_qa_kubectl -n "${ns}" get pods -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null || true)
     done
+    [[ -n "${GITHUB_ACTIONS:-}" ]] && _qa_annotate_diagnostics "${dir}"
     return 0
+}
+
+# CI: surface the essentials as workflow annotations (job logs need authentication to read).
+_qa_annotate_diagnostics() {
+    local dir="$1" f body
+    _qa_gha() { local title="$1" text="$2"; text="${text//'%'/'%25'}"; echo "::error title=${title}::${text//$'\n'/%0A}"; }
+    for f in "${dir}"/*-resources.txt; do
+        [[ -f "${f}" ]] && _qa_gha "$(basename "${f}")" "$(grep -E '^(pod|NAME)' "${f}" | head -40)"
+    done
+    for f in "${dir}"/*-events.txt; do
+        [[ -f "${f}" ]] && _qa_gha "$(basename "${f}")" "$(grep -Ev ' Normal ' "${f}" | tail -25)"
+    done
+    for f in "${dir}"/*.log; do
+        [[ -f "${f}" ]] || continue
+        body="$(grep -Eai 'error|exception|fatal|fail|denied|refused' "${f}" | tail -15)"
+        [[ -n "${body}" ]] || body="$(tail -8 "${f}")"
+        _qa_gha "$(basename "${f}")" "${body:0:3500}"
+    done
 }
 
 _qa_teardown() {

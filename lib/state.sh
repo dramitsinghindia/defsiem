@@ -25,7 +25,7 @@ clear_all_states() { rm -f "${STATE_DIR}"/.state_*_done; log_info "Build state c
 
 check_host_prereqs() {
     local cmd
-    for cmd in git tar sed sha256sum flock realpath "${CONTAINER_RUNTIME}"; do
+    for cmd in git tar sed sha256sum flock realpath jq "${CONTAINER_RUNTIME}"; do
         if ! command -v "$cmd" &> /dev/null; then
             log_error "Host prerequisite missing: $cmd"
         fi

@@ -12,7 +12,11 @@ exec > >(tee -a "${OUTPUT_DIR_ABS}/build_$(date +%Y%m%d).log") 2>&1
 log_info()    { echo -e "${BLUE}[INFO] $(date -u +'%Y-%m-%dT%H:%M:%SZ') - $1${NC}"; }
 log_success() { echo -e "${GREEN}[SUCCESS] $(date -u +'%Y-%m-%dT%H:%M:%SZ') - $1${NC}"; }
 log_warn()    { echo -e "${YELLOW}[WARN] $(date -u +'%Y-%m-%dT%H:%M:%SZ') - $1${NC}"; }
-log_error()   { echo -e "${RED}[ERROR] $(date -u +'%Y-%m-%dT%H:%M:%SZ') - $1${NC}"; exit 1; }
+log_error()   {
+    echo -e "${RED}[ERROR] $(date -u +'%Y-%m-%dT%H:%M:%SZ') - $1${NC}"
+    [[ -n "${GITHUB_ACTIONS:-}" ]] && echo "::error title=defsiem_build::${1//$'\n'/%0A}"
+    exit 1
+}
 
 emit_telemetry() {
     local status="$1"
@@ -36,5 +40,6 @@ error_handler() {
     # Notify BEFORE logging: log_error exits the process.
     emit_telemetry "FAILED" "Command '${command}' failed at line ${line_no} (exit ${exit_code})."
     echo -e "${RED}[ERROR] $(date -u +'%Y-%m-%dT%H:%M:%SZ') - Command '${command}' failed at line ${line_no} with exit code ${exit_code}.${NC}"
+    [[ -n "${GITHUB_ACTIONS:-}" ]] && echo "::error title=defsiem_build::Command '${command}' failed (line ${line_no}, exit ${exit_code})"
     exit "${exit_code}"
 }

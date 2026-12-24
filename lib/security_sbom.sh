@@ -12,10 +12,22 @@ _sbom_scan() {
     ${CONTAINER_RUNTIME} run --rm -v "${OUTPUT_DIR_ABS}:/output:ro,z" "${SYFT_IMAGE}" \
         scan "${source}" -o spdx-json > "${OUTPUT_DIR_ABS}/sbom/${name}.spdx.json"
     if [[ "${RUN_VULN_SCAN}" -eq 1 ]]; then
-        local -a fail=()
-        [[ "${FAIL_ON_CRITICAL_VULN}" -eq 1 ]] && fail=(--fail-on critical)
+        local report="${OUTPUT_DIR_ABS}/sbom/${name}.grype.json" fixable
         if ! ${CONTAINER_RUNTIME} run --rm -v "${OUTPUT_DIR_ABS}/sbom:/sbom:ro,z" "${GRYPE_IMAGE}" \
-                "sbom:/sbom/${name}.spdx.json" -o json "${fail[@]}" > "${OUTPUT_DIR_ABS}/sbom/${name}.grype.json"; then
+                "sbom:/sbom/${name}.spdx.json" -o json > "${report}"; then
+            log_warn "Grype failed for ${name}"
+            SBOM_FAILED+=("${name} (scan error)")
+            return 0
+        fi
+        # Gate on CRITICAL findings that have a fix available: those are actionable now.
+        # Unfixed findings stay in the published report for risk acceptance.
+        fixable="$(jq -r '[.matches[] | select(.vulnerability.severity == "Critical"
+                                           and .vulnerability.fix.state == "fixed")
+                          | "\(.artifact.name)@\(.artifact.version): \(.vulnerability.id) -> \(.vulnerability.fix.versions | join("/"))"]
+                         | unique | .[]' "${report}")"
+        log_info "Grype ${name}: $(jq '.matches | length' "${report}") finding(s), $(jq '[.matches[] | select(.vulnerability.severity == "Critical")] | length' "${report}") critical"
+        if [[ -n "${fixable}" && "${FAIL_ON_CRITICAL_VULN}" -eq 1 ]]; then
+            log_warn "Fixable critical vulnerabilities in ${name}:"$'\n'"${fixable}"
             SBOM_FAILED+=("${name}")
         fi
     fi
