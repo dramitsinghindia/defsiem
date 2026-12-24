@@ -43,6 +43,10 @@ All notable changes to this project are documented here. The format follows
   the gate fails on fixable critical vulnerabilities and publishes the full reports; image picks up
   OS security updates.
 
+- Offline-installer SBOMs listed no Python packages (Syft does not catalogue loose wheels), so the
+  vulnerability gate never covered them; wheel metadata is now unpacked for scanning, an SBOM with
+  fewer packages than shipped wheels fails the build, and Grype reports are published with releases.
+
 ### CI
 - Container image build and the full kind/Podman geo-HA E2E (DC + DR OpenSearch, CCR, ISM,
   Dashboards, DefSIEM server + agent) now run on feature branches, each publishing a verification
