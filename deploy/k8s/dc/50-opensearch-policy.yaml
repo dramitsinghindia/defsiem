@@ -1,0 +1,48 @@
+# =============================================================================
+# deploy/k8s/dc/50-opensearch-policy.yaml - Transport segmentation + HA budget
+# -----------------------------------------------------------------------------
+# 9200 (REST, TLS + auth) is open: NodePort consumers and in-cluster clients.
+# 9300 (transport, mTLS) only from OpenSearch pods of the DC and DR sites, so
+# nothing else in the cluster (DefSIEM pods, other tenants) can reach it.
+# =============================================================================
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: opensearch-dc-ingress
+  namespace: defsiem-dc
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: opensearch-dc
+  policyTypes: ["Ingress"]
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 9200
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: defsiem-dc
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: opensearch
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: defsiem-dr
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: opensearch
+      ports:
+        - protocol: TCP
+          port: 9300
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: opensearch-dc
+  namespace: defsiem-dc
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: opensearch-dc

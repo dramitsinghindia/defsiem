@@ -1,0 +1,130 @@
+# =============================================================================
+# deploy/k8s/defsiem/30-agent.yaml - DefSIEM Agent (QA event generator)
+# -----------------------------------------------------------------------------
+# Enrolls against defsiem-manager:1515 and reports on 1514/tcp. It monitors
+# /var/log/secure so the QA harness can inject a real sshd auth-failure line.
+# =============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: defsiem-agent-bootstrap
+  namespace: defsiem-dc
+  labels:
+    app.kubernetes.io/name: defsiem-agent
+    app.kubernetes.io/part-of: defsiem
+data:
+  entrypoint.sh: |
+    #!/bin/bash
+    set -euo pipefail
+
+    DEFSIEM_HOME="${DEFSIEM_HOME:-/var/defsiem}"
+    CONF="${DEFSIEM_HOME}/etc/ossec.conf"
+    CONTROL="${DEFSIEM_HOME}/bin/defsiem-control"
+    AUTH="${DEFSIEM_HOME}/bin/agent-auth"
+    MANAGER="${DEFSIEM_MANAGER:?DEFSIEM_MANAGER must be set}"
+    AGENT_NAME="${HOSTNAME}"
+
+    fatal() { echo "[defsiem-agent] FATAL: $*" >&2; exit 1; }
+    [[ -f "${CONF}" ]]    || fatal "${CONF} not found (is the agent RPM installed?)"
+    [[ -x "${CONTROL}" ]] || fatal "${CONTROL} not found"
+    [[ -x "${AUTH}" ]]    || fatal "${AUTH} not found"
+
+    sed -i "s|<address>[^<]*</address>|<address>${MANAGER}</address>|" "${CONF}"
+    grep -q "<address>${MANAGER}</address>" "${CONF}" || fatal "failed to set manager address"
+
+    touch /var/log/secure
+    chmod 0600 /var/log/secure
+    if ! grep -q '<location>/var/log/secure</location>' "${CONF}"; then
+        cat >> "${CONF}" <<'XML'
+
+    <ossec_config>
+      <localfile>
+        <log_format>syslog</log_format>
+        <location>/var/log/secure</location>
+      </localfile>
+    </ossec_config>
+    XML
+    fi
+
+    enrolled=0
+    for ((attempt = 1; attempt <= 30; attempt++)); do
+        if "${AUTH}" -m "${MANAGER}" -A "${AGENT_NAME}"; then
+            enrolled=1
+            break
+        fi
+        echo "[defsiem-agent] enrollment attempt ${attempt}/30 failed; retrying in 10s"
+        sleep 10
+    done
+    (( enrolled == 1 )) || fatal "could not enroll with ${MANAGER}:1515"
+
+    shutdown() {
+        "${CONTROL}" stop || true
+        exit 0
+    }
+    trap shutdown TERM INT
+
+    "${CONTROL}" start
+    touch "${DEFSIEM_HOME}/logs/ossec.log"
+    tail -F "${DEFSIEM_HOME}/logs/ossec.log" &
+    wait $!
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: defsiem-agent
+  namespace: defsiem-dc
+  labels:
+    app.kubernetes.io/name: defsiem-agent
+    app.kubernetes.io/part-of: defsiem
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: defsiem-agent
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: defsiem-agent
+        app.kubernetes.io/part-of: defsiem
+    spec:
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: defsiem-agent
+          image: localhost/defsiem-agent:qa
+          imagePullPolicy: Never
+          command: ["/bin/bash", "/opt/defsiem-k8s/entrypoint.sh"]
+          env:
+            - name: DEFSIEM_MANAGER
+              value: defsiem-manager.defsiem-dc.svc.cluster.local
+            - name: DEFSIEM_HOME
+              value: /var/defsiem
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          readinessProbe:
+            exec:
+              command: ["pgrep", "-f", "agentd"]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["pgrep", "-f", "agentd"]
+            initialDelaySeconds: 120
+            periodSeconds: 30
+            failureThreshold: 4
+          volumeMounts:
+            - name: bootstrap
+              mountPath: /opt/defsiem-k8s
+              readOnly: true
+      volumes:
+        - name: bootstrap
+          configMap:
+            name: defsiem-agent-bootstrap
+            defaultMode: 0555

@@ -1,0 +1,54 @@
+# =============================================================================
+# deploy/k8s/dc/20-opensearch-services.yaml
+# -----------------------------------------------------------------------------
+# opensearch-dc-headless : stable per-pod DNS for discovery + CCR seeds (9300)
+# opensearch-dc          : REST API. NodePort 30920 = third-party API edge;
+#                          its ClusterIP is used in-cluster (Fluent Bit, OSD).
+# =============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: opensearch-dc-headless
+  namespace: defsiem-dc
+  labels:
+    app.kubernetes.io/name: opensearch
+    app.kubernetes.io/instance: opensearch-dc
+    app.kubernetes.io/part-of: defsiem
+spec:
+  clusterIP: None
+  # Nodes must resolve each other before they are Ready (cluster bootstrap).
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: opensearch
+    app.kubernetes.io/instance: opensearch-dc
+  ports:
+    - name: http
+      port: 9200
+      targetPort: 9200
+      protocol: TCP
+    - name: transport
+      port: 9300
+      targetPort: 9300
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: opensearch-dc
+  namespace: defsiem-dc
+  labels:
+    app.kubernetes.io/name: opensearch
+    app.kubernetes.io/instance: opensearch-dc
+    app.kubernetes.io/part-of: defsiem
+spec:
+  type: NodePort
+  externalTrafficPolicy: Cluster
+  selector:
+    app.kubernetes.io/name: opensearch
+    app.kubernetes.io/instance: opensearch-dc
+  ports:
+    - name: https-api
+      port: 9200
+      targetPort: 9200
+      nodePort: 30920
+      protocol: TCP

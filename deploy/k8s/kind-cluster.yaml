@@ -1,0 +1,26 @@
+# =============================================================================
+# deploy/k8s/kind-cluster.yaml - Ephemeral QA cluster (Podman provider)
+# -----------------------------------------------------------------------------
+# Single control-plane node hosting BOTH sites (defsiem-dc / defsiem-dr) so that
+# CoreDNS resolves cross-site transport seeds (9300) without host port plumbing.
+# NodePorts are published on 127.0.0.1 only; they are the "external" API edge
+# used by third-party tools and by the QA harness.
+# Usage: KIND_EXPERIMENTAL_PROVIDER=podman kind create cluster --name defsiem-qa --config <this>
+# =============================================================================
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+networking:
+  ipFamily: ipv4
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      # DC OpenSearch REST API (NodePort Service opensearch-dc)
+      - containerPort: 30920
+        hostPort: 30920
+        listenAddress: "127.0.0.1"
+        protocol: TCP
+      # DC OpenSearch Dashboards (NodePort Service opensearch-dashboards)
+      - containerPort: 30561
+        hostPort: 30561
+        listenAddress: "127.0.0.1"
+        protocol: TCP

@@ -1,0 +1,79 @@
+# =============================================================================
+# deploy/k8s/dc/10-opensearch-config.yaml - DC OpenSearch static configuration
+# -----------------------------------------------------------------------------
+# Only settings that CANNOT be expressed safely as container ENV live here:
+# X.500 DN lists contain commas, and the image entrypoint turns every
+# "a.b=c" ENV var into "-Ea.b=c", where commas are parsed as list separators.
+# Everything else (TLS paths, compression, memory lock, discovery) is ENV in
+# the StatefulSet.
+# =============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: opensearch-dc-config
+  namespace: defsiem-dc
+  labels:
+    app.kubernetes.io/name: opensearch
+    app.kubernetes.io/instance: opensearch-dc
+    app.kubernetes.io/part-of: defsiem
+data:
+  opensearch.yml: |
+    cluster.name: defsiem-dc
+    network.host: 0.0.0.0
+
+    # ---- mTLS (shared DefSIEM Root CA across DC + DR) -----------------------
+    # Hostname verification is OFF because sniff-mode peers (including CCR from
+    # DR) connect to published pod IPs, which cannot be in a pre-issued SAN.
+    # Trust is still mutual and strict: both peers must present a leaf signed by
+    # the DefSIEM Root CA AND match plugins.security.nodes_dn below.
+    plugins.security.ssl.transport.enforce_hostname_verification: false
+    plugins.security.ssl.transport.enabled_protocols:
+      - "TLSv1.3"
+      - "TLSv1.2"
+    plugins.security.ssl.http.enabled: true
+    plugins.security.ssl.http.enabled_protocols:
+      - "TLSv1.3"
+      - "TLSv1.2"
+
+    # Node identities allowed on the transport layer. The wildcard admits both
+    # CN=opensearch-dc (local) and CN=opensearch-dr (the CCR follower site).
+    plugins.security.nodes_dn:
+      - "CN=opensearch-*,OU=Nodes,O=DefSIEM,L=QA,C=US"
+    # Break-glass certificate for securityadmin.sh (kept outside the cluster).
+    plugins.security.authcz.admin_dn:
+      - "CN=defsiem-admin,OU=Ops,O=DefSIEM,L=QA,C=US"
+
+    # Bootstrap .opendistro_security from config/opensearch-security/*.yml on
+    # first start (internal_users.yml is injected from a Secret).
+    plugins.security.allow_default_init_securityindex: true
+    plugins.security.restapi.roles_enabled:
+      - "all_access"
+      - "security_rest_api_access"
+    plugins.security.enable_snapshot_restore_privilege: true
+    plugins.security.check_snapshot_restore_write_privileges: true
+
+  # Wrapper entrypoint: raises RLIMIT_MEMLOCK (required for
+  # bootstrap.memory_lock=true, which is a hard bootstrap check on a
+  # multi-node cluster), derives the hot/warm/cold node attribute from the
+  # StatefulSet ordinal, then drops to uid 1000 before starting OpenSearch.
+  start.sh: |
+    #!/bin/bash
+    set -euo pipefail
+
+    ordinal="${POD_NAME##*-}"
+    IFS=',' read -r -a tiers <<< "${DEFSIEM_TIER_LAYOUT:-hot}"
+    if [[ "${ordinal}" =~ ^[0-9]+$ ]] && (( ordinal < ${#tiers[@]} )); then
+        tier="${tiers[${ordinal}]}"
+    else
+        tier="${tiers[-1]}"
+    fi
+
+    if ! ulimit -l unlimited; then
+        echo "[defsiem] FATAL: cannot raise RLIMIT_MEMLOCK (needs CAP_SYS_RESOURCE and a rootful container runtime)" >&2
+        exit 1
+    fi
+    echo "[defsiem] node=${POD_NAME} tier=${tier} memlock=$(ulimit -l)"
+
+    exec env "node.attr.temp=${tier}" HOME=/usr/share/opensearch \
+        chroot --userspec=1000:1000 / \
+        /bin/bash -c 'cd /usr/share/opensearch && exec ./opensearch-docker-entrypoint.sh opensearch'

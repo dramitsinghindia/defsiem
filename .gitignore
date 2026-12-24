@@ -1,0 +1,11 @@
+# Build workspace, artifacts and QA secrets (never commit)
+build/
+output/
+.build_state/
+*.rpm
+*.deb
+*.msi
+*.tar
+*.pem
+*.key
+kubeconfig

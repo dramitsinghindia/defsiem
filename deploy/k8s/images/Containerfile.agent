@@ -1,0 +1,20 @@
+# =============================================================================
+# deploy/k8s/images/Containerfile.agent - DefSIEM Agent QA image
+# Build context: a staging dir holding ONLY the non-debuginfo agent RPM(s)
+# (prepared by lib/qa_tests.sh from output/rpms/agents/el9).
+# Runtime logic (entrypoint) is shipped via ConfigMap, not baked in.
+# =============================================================================
+FROM docker.io/rockylinux/rockylinux:9
+
+LABEL org.opencontainers.image.title="defsiem-agent" \
+      org.opencontainers.image.description="DefSIEM Agent (QA, built from Tier-0 RPMs)" \
+      org.opencontainers.image.vendor="DefSIEM"
+
+COPY *.rpm /tmp/defsiem-pkgs/
+
+RUN dnf install -y --setopt=install_weak_deps=False procps-ng findutils /tmp/defsiem-pkgs/*.rpm \
+ && dnf clean all \
+ && rm -rf /tmp/defsiem-pkgs /var/cache/dnf \
+ && test -x /var/defsiem/bin/defsiem-control \
+ && test -x /var/defsiem/bin/agent-auth
+

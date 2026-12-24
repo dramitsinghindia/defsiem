@@ -1,0 +1,31 @@
+# =============================================================================
+# deploy/k8s/dr/20-opensearch-services.yaml
+# -----------------------------------------------------------------------------
+# DR is not an ingestion target, so it is exposed ONLY through a headless
+# Service: stable per-pod DNS for discovery and for operators/QA reaching the
+# REST API (kubectl port-forward pod/opensearch-dr-0 19200:9200).
+# =============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: opensearch-dr-headless
+  namespace: defsiem-dr
+  labels:
+    app.kubernetes.io/name: opensearch
+    app.kubernetes.io/instance: opensearch-dr
+    app.kubernetes.io/part-of: defsiem
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: opensearch
+    app.kubernetes.io/instance: opensearch-dr
+  ports:
+    - name: http
+      port: 9200
+      targetPort: 9200
+      protocol: TCP
+    - name: transport
+      port: 9300
+      targetPort: 9300
+      protocol: TCP

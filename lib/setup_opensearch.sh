@@ -1,0 +1,657 @@
+#!/usr/bin/env bash
+# =============================================================================
+# lib/setup_opensearch.sh - DefSIEM Geo-Distributed OpenSearch Site Bootstrap
+# -----------------------------------------------------------------------------
+# Execute:  OPENSEARCH_PASSWORD=... bash lib/setup_opensearch.sh --role dc|dr [opts]
+# Sourced:  defsiem_build.sh sources every lib/*.sh. When sourced, this file only
+#           defines functions (sos_* namespace); sos_main is guarded below.
+#
+# Secrets are NEVER accepted on argv (visible in `ps`):
+#   OPENSEARCH_PASSWORD      (required)  password of --user
+#   DEFSIEM_INGEST_PASSWORD  (dc, opt.)  password for the least-privilege
+#                                        Fluent Bit writer (--ingest-user)
+# All requests are idempotent: re-running converges instead of failing.
+# =============================================================================
+set -euo pipefail
+
+# ---- Logging (reuse lib/logging.sh when sourced, standalone otherwise) ------
+sos_info() {
+    if declare -F log_info >/dev/null; then log_info "[setup_opensearch] $*"
+    else printf '[INFO] %s - [setup_opensearch] %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "$*"; fi
+}
+sos_ok() {
+    if declare -F log_success >/dev/null; then log_success "[setup_opensearch] $*"
+    else printf '[SUCCESS] %s - [setup_opensearch] %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "$*"; fi
+}
+sos_warn() {
+    if declare -F log_warn >/dev/null; then log_warn "[setup_opensearch] $*"
+    else printf '[WARN] %s - [setup_opensearch] %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "$*" >&2; fi
+}
+sos_die() {
+    printf '[ERROR] %s - [setup_opensearch] %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "$*" >&2
+    exit 1
+}
+
+# ---- Defaults ---------------------------------------------------------------
+sos_defaults() {
+    SOS_ROLE=""
+    SOS_URL=""
+    SOS_USER="admin"
+    SOS_CACERT=""
+    SOS_TIMEOUT=600
+    # DC
+    SOS_DASHBOARDS_URL=""
+    SOS_INDEX_PATTERN="defsiem-alerts-*"
+    SOS_INDEX_PATTERN_ID="defsiem-alerts"
+    SOS_ISM_POLICY_ID="defsiem-alerts-lifecycle"
+    SOS_TEMPLATE_NAME="defsiem-alerts"
+    SOS_HOT_AGE="180d"
+    SOS_COLD_AGE="365d"
+    SOS_HOT_REPLICAS=0
+    SOS_WARM_REPLICAS=0
+    SOS_INGEST_USER="defsiem-ingest"
+    # DR
+    SOS_LEADER_ALIAS="dc-leader"
+    SOS_LEADER_SEEDS=""
+    SOS_AUTOFOLLOW_NAME="defsiem-alerts-autofollow"
+    SOS_CCR_ROLE="all_access"
+    SOS_MAX_BYTES_PER_SEC="20mb"
+    SOS_CHUNK_SIZE="4mb"
+    SOS_MAX_FILE_CHUNKS=2
+    SOS_OPS_BATCH_SIZE=20000
+    SOS_READERS_PER_SHARD=1
+    # Runtime
+    SOS_TMP=""
+    SOS_CURL_CFG=""
+    SOS_STATUS="000"
+    SOS_BODY=""
+}
+
+sos_usage() {
+    cat <<'USAGE'
+Usage: OPENSEARCH_PASSWORD=<pw> setup_opensearch.sh --role dc|dr --url <https://host:port> --cacert <ca.pem> [options]
+
+Common:
+  --role dc|dr                  Site role to configure (required)
+  --url URL                     OpenSearch REST endpoint of THIS site (required)
+  --cacert FILE                 Root CA used to verify the REST endpoint (required)
+  --user NAME                   Admin user (default: admin)
+  --timeout SECONDS             Max wait for readiness gates (default: 600)
+
+DC (--role dc):
+  --dashboards-url URL          OpenSearch Dashboards endpoint (required for dc)
+  --index-pattern PATTERN       Default: defsiem-alerts-*
+  --hot-age AGE                 Hot residency before warm (default: 180d = 6 months)
+  --cold-age AGE                Index age at which warm -> cold (default: 365d)
+  --hot-replicas N              Replicas while hot (default: 0; one hot node in QA)
+  --warm-replicas N             Replicas in warm/cold (default: 0)
+  --ingest-user NAME            Least-privilege Fluent Bit writer (default: defsiem-ingest)
+                                Created only if DEFSIEM_INGEST_PASSWORD is exported.
+
+DR (--role dr):
+  --leader-alias NAME           Remote cluster alias for DC (default: dc-leader)
+  --leader-seeds H:P[,H:P...]   DC transport seeds on 9300 (required for dr)
+  --ccr-role ROLE               Role used for leader/follower CCR (default: all_access)
+  --max-bytes-per-sec SIZE      Recovery/replication throttle (default: 20mb)
+  --chunk-size SIZE             CCR bootstrap file chunk size (default: 4mb)
+  --max-file-chunks N           Concurrent CCR file chunks (default: 2)
+  --ops-batch-size N            Ops per CCR changes fetch (default: 20000)
+  --readers-per-shard N         Concurrent CCR readers per shard (default: 1)
+USAGE
+}
+
+sos_parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --role)              SOS_ROLE="${2:-}"; shift 2 ;;
+            --url)               SOS_URL="${2:-}"; shift 2 ;;
+            --cacert)            SOS_CACERT="${2:-}"; shift 2 ;;
+            --user)              SOS_USER="${2:-}"; shift 2 ;;
+            --timeout)           SOS_TIMEOUT="${2:-}"; shift 2 ;;
+            --dashboards-url)    SOS_DASHBOARDS_URL="${2:-}"; shift 2 ;;
+            --index-pattern)     SOS_INDEX_PATTERN="${2:-}"; shift 2 ;;
+            --hot-age)           SOS_HOT_AGE="${2:-}"; shift 2 ;;
+            --cold-age)          SOS_COLD_AGE="${2:-}"; shift 2 ;;
+            --hot-replicas)      SOS_HOT_REPLICAS="${2:-}"; shift 2 ;;
+            --warm-replicas)     SOS_WARM_REPLICAS="${2:-}"; shift 2 ;;
+            --ingest-user)       SOS_INGEST_USER="${2:-}"; shift 2 ;;
+            --leader-alias)      SOS_LEADER_ALIAS="${2:-}"; shift 2 ;;
+            --leader-seeds)      SOS_LEADER_SEEDS="${2:-}"; shift 2 ;;
+            --ccr-role)          SOS_CCR_ROLE="${2:-}"; shift 2 ;;
+            --max-bytes-per-sec) SOS_MAX_BYTES_PER_SEC="${2:-}"; shift 2 ;;
+            --chunk-size)        SOS_CHUNK_SIZE="${2:-}"; shift 2 ;;
+            --max-file-chunks)   SOS_MAX_FILE_CHUNKS="${2:-}"; shift 2 ;;
+            --ops-batch-size)    SOS_OPS_BATCH_SIZE="${2:-}"; shift 2 ;;
+            --readers-per-shard) SOS_READERS_PER_SHARD="${2:-}"; shift 2 ;;
+            -h|--help)           sos_usage; exit 0 ;;
+            *) sos_usage >&2; sos_die "Unknown argument: $1" ;;
+        esac
+    done
+}
+
+sos_validate() {
+    local size_re='^[0-9]+(b|kb|mb|gb)$' age_re='^[0-9]+(d|h|m|s)$' int_re='^[0-9]+$'
+    [[ "${SOS_ROLE}" == "dc" || "${SOS_ROLE}" == "dr" ]] || sos_die "--role must be 'dc' or 'dr'"
+    [[ "${SOS_URL}" =~ ^https:// ]] || sos_die "--url must be an https:// endpoint"
+    SOS_URL="${SOS_URL%/}"
+    [[ -r "${SOS_CACERT}" ]] || sos_die "--cacert '${SOS_CACERT}' is not readable"
+    [[ -n "${OPENSEARCH_PASSWORD:-}" ]] || sos_die "OPENSEARCH_PASSWORD must be exported (never pass secrets on argv)"
+    [[ "${SOS_TIMEOUT}" =~ ${int_re} ]] || sos_die "--timeout must be an integer"
+
+    if [[ "${SOS_ROLE}" == "dc" ]]; then
+        [[ "${SOS_DASHBOARDS_URL}" =~ ^https?:// ]] || sos_die "--dashboards-url is required for --role dc"
+        SOS_DASHBOARDS_URL="${SOS_DASHBOARDS_URL%/}"
+        [[ "${SOS_HOT_AGE}" =~ ${age_re} ]]  || sos_die "--hot-age must look like 180d"
+        [[ "${SOS_COLD_AGE}" =~ ${age_re} ]] || sos_die "--cold-age must look like 365d"
+        [[ "${SOS_HOT_REPLICAS}" =~ ${int_re} ]]  || sos_die "--hot-replicas must be an integer"
+        [[ "${SOS_WARM_REPLICAS}" =~ ${int_re} ]] || sos_die "--warm-replicas must be an integer"
+    else
+        [[ -n "${SOS_LEADER_SEEDS}" ]] || sos_die "--leader-seeds is required for --role dr"
+        [[ "${SOS_LEADER_ALIAS}" =~ ^[a-z0-9_-]+$ ]] || sos_die "--leader-alias must match [a-z0-9_-]+"
+        [[ "${SOS_MAX_BYTES_PER_SEC}" =~ ${size_re} ]] || sos_die "--max-bytes-per-sec must look like 20mb"
+        [[ "${SOS_CHUNK_SIZE}" =~ ${size_re} ]]        || sos_die "--chunk-size must look like 4mb"
+        [[ "${SOS_MAX_FILE_CHUNKS}" =~ ${int_re} ]]    || sos_die "--max-file-chunks must be an integer"
+        [[ "${SOS_OPS_BATCH_SIZE}" =~ ${int_re} ]]     || sos_die "--ops-batch-size must be an integer"
+        [[ "${SOS_READERS_PER_SHARD}" =~ ${int_re} ]]  || sos_die "--readers-per-shard must be an integer"
+    fi
+}
+
+sos_require_tools() {
+    local t
+    for t in curl jq mktemp; do
+        command -v "${t}" >/dev/null 2>&1 || sos_die "Required tool missing: ${t}"
+    done
+}
+
+# ---- HTTP layer -------------------------------------------------------------
+# Credentials go through a 0600 curl config file, never through argv.
+sos_init_http() {
+    SOS_TMP="$(mktemp -d)"
+    chmod 700 "${SOS_TMP}"
+    SOS_CURL_CFG="${SOS_TMP}/curl.cfg"
+    local esc_user="${SOS_USER//\\/\\\\}" esc_pw="${OPENSEARCH_PASSWORD//\\/\\\\}"
+    esc_user="${esc_user//\"/\\\"}"
+    esc_pw="${esc_pw//\"/\\\"}"
+    ( umask 077; printf 'user = "%s:%s"\n' "${esc_user}" "${esc_pw}" > "${SOS_CURL_CFG}" )
+}
+
+# sos_request METHOD URL [BODY_FILE|""] [EXTRA_HEADER ...]
+# Sets SOS_STATUS / SOS_BODY. Returns non-zero only on transport failure.
+sos_request() {
+    local method="$1" url="$2" body_file="${3:-}"
+    if [[ $# -ge 3 ]]; then shift 3; else shift $#; fi
+    local -a args=(
+        --silent --show-error --globoff
+        --connect-timeout 10 --max-time 120
+        --cacert "${SOS_CACERT}"
+        --config "${SOS_CURL_CFG}"
+        -X "${method}"
+        -H 'Content-Type: application/json'
+        -o "${SOS_TMP}/response.body"
+        -w '%{http_code}'
+    )
+    local header
+    for header in "$@"; do
+        args+=(-H "${header}")
+    done
+    if [[ -n "${body_file}" ]]; then
+        args+=(--data-binary "@${body_file}")
+    fi
+    SOS_STATUS="000"
+    SOS_BODY=""
+    local code
+    if ! code="$(curl "${args[@]}" "${url}")"; then
+        return 1
+    fi
+    SOS_STATUS="${code}"
+    SOS_BODY="$(cat "${SOS_TMP}/response.body" 2>/dev/null || true)"
+    return 0
+}
+
+sos_trunc() { local s="$1"; printf '%s' "${s:0:600}"; }
+
+# sos_call: like sos_request, but any non-2xx is fatal.
+sos_call() {
+    local method="$1" url="$2"
+    sos_request "$@" || sos_die "Transport failure: ${method} ${url}"
+    if [[ ! "${SOS_STATUS}" =~ ^2[0-9][0-9]$ ]]; then
+        sos_die "${method} ${url} -> HTTP ${SOS_STATUS}: $(sos_trunc "${SOS_BODY}")"
+    fi
+}
+
+# ---- Readiness gates --------------------------------------------------------
+sos_wait_for_cluster() {
+    local deadline=$(( SECONDS + SOS_TIMEOUT )) health
+    sos_info "Waiting for cluster at ${SOS_URL} (>= yellow, timeout ${SOS_TIMEOUT}s)..."
+    while (( SECONDS < deadline )); do
+        if sos_request GET "${SOS_URL}/_cluster/health?wait_for_status=yellow&timeout=10s" \
+           && [[ "${SOS_STATUS}" == "200" ]]; then
+            health="$(jq -r '.status // "unknown"' <<<"${SOS_BODY}" 2>/dev/null || echo unknown)"
+            if [[ "${health}" == "green" || "${health}" == "yellow" ]]; then
+                sos_ok "Cluster '$(jq -r '.cluster_name' <<<"${SOS_BODY}")' is ${health} ($(jq -r '.number_of_nodes' <<<"${SOS_BODY}") nodes)."
+                return 0
+            fi
+        fi
+        sleep 5
+    done
+    sos_die "Cluster at ${SOS_URL} not ready after ${SOS_TIMEOUT}s (last HTTP ${SOS_STATUS}: $(sos_trunc "${SOS_BODY}"))"
+}
+
+sos_wait_for_dashboards() {
+    local deadline=$(( SECONDS + SOS_TIMEOUT )) state
+    sos_info "Waiting for OpenSearch Dashboards at ${SOS_DASHBOARDS_URL} ..."
+    while (( SECONDS < deadline )); do
+        if sos_request GET "${SOS_DASHBOARDS_URL}/api/status" "" "osd-xsrf: true" \
+           && [[ "${SOS_STATUS}" == "200" ]]; then
+            state="$(jq -r '.status.overall.state // "green"' <<<"${SOS_BODY}" 2>/dev/null || echo unknown)"
+            if [[ "${state}" == "green" ]]; then
+                sos_ok "OpenSearch Dashboards is available."
+                return 0
+            fi
+        fi
+        sleep 5
+    done
+    sos_die "Dashboards not ready after ${SOS_TIMEOUT}s (last HTTP ${SOS_STATUS}: $(sos_trunc "${SOS_BODY}"))"
+}
+
+# =============================================================================
+# DC ROLE
+# =============================================================================
+
+# Hot (180d) -> Warm -> Cold using node.attr.temp allocation filtering.
+# Daily indices (defsiem-alerts-YYYY.MM.DD) make min_index_age == data age,
+# so no rollover alias is required.
+sos_dc_push_ism_policy() {
+    local body="${SOS_TMP}/ism_policy.json"
+    jq -n \
+        --arg hot "${SOS_HOT_AGE}" \
+        --arg cold "${SOS_COLD_AGE}" \
+        --arg pattern "${SOS_INDEX_PATTERN}" \
+        --argjson warm_replicas "${SOS_WARM_REPLICAS}" '
+    def retry: {"count": 5, "backoff": "exponential", "delay": "10m"};
+    {
+      "policy": {
+        "description": ("DefSIEM alerts lifecycle: hot " + $hot + " -> warm -> cold at " + $cold),
+        "default_state": "hot",
+        "states": [
+          {
+            "name": "hot",
+            "actions": [ { "retry": retry, "index_priority": { "priority": 100 } } ],
+            "transitions": [ { "state_name": "warm", "conditions": { "min_index_age": $hot } } ]
+          },
+          {
+            "name": "warm",
+            "actions": [
+              { "retry": retry, "read_only": {} },
+              { "retry": retry, "replica_count": { "number_of_replicas": $warm_replicas } },
+              { "retry": retry, "allocation": { "require": { "temp": "warm" }, "wait_for": true } },
+              { "retry": retry, "force_merge": { "max_num_segments": 1 } },
+              { "retry": retry, "index_priority": { "priority": 50 } }
+            ],
+            "transitions": [ { "state_name": "cold", "conditions": { "min_index_age": $cold } } ]
+          },
+          {
+            "name": "cold",
+            "actions": [
+              { "retry": retry, "replica_count": { "number_of_replicas": 0 } },
+              { "retry": retry, "allocation": { "require": { "temp": "cold" }, "wait_for": true } },
+              { "retry": retry, "index_priority": { "priority": 0 } }
+            ],
+            "transitions": []
+          }
+        ],
+        "ism_template": [ { "index_patterns": [ $pattern ], "priority": 100 } ]
+      }
+    }' > "${body}"
+
+    local url="${SOS_URL}/_plugins/_ism/policies/${SOS_ISM_POLICY_ID}"
+    sos_request GET "${url}" || sos_die "Transport failure reading ISM policy"
+    case "${SOS_STATUS}" in
+        200)
+            local seq term
+            seq="$(jq -r '._seq_no' <<<"${SOS_BODY}")"
+            term="$(jq -r '._primary_term' <<<"${SOS_BODY}")"
+            sos_call PUT "${url}?if_seq_no=${seq}&if_primary_term=${term}" "${body}"
+            sos_ok "ISM policy '${SOS_ISM_POLICY_ID}' updated (applies to newly managed indices)."
+            ;;
+        404)
+            sos_call PUT "${url}" "${body}"
+            sos_ok "ISM policy '${SOS_ISM_POLICY_ID}' created (hot ${SOS_HOT_AGE} -> warm -> cold @ ${SOS_COLD_AGE})."
+            ;;
+        *)
+            sos_die "Unexpected HTTP ${SOS_STATUS} reading ISM policy: $(sos_trunc "${SOS_BODY}")"
+            ;;
+    esac
+}
+
+sos_dc_push_index_template() {
+    local body="${SOS_TMP}/index_template.json"
+    jq -n \
+        --arg pattern "${SOS_INDEX_PATTERN}" \
+        --arg policy "${SOS_ISM_POLICY_ID}" \
+        --argjson hot_replicas "${SOS_HOT_REPLICAS}" '
+    {
+      "index_patterns": [ $pattern ],
+      "priority": 200,
+      "template": {
+        "settings": {
+          "index.number_of_shards": 1,
+          "index.number_of_replicas": $hot_replicas,
+          "index.refresh_interval": "5s",
+          "index.codec": "best_compression",
+          "index.routing.allocation.require.temp": "hot",
+          "index.mapping.total_fields.limit": 10000,
+          "index.soft_deletes.enabled": true,
+          "index.soft_deletes.retention_lease.period": "12h"
+        },
+        "mappings": {
+          "dynamic_templates": [
+            { "strings_as_keyword": {
+                "match_mapping_type": "string",
+                "mapping": { "type": "keyword", "ignore_above": 1024 } } }
+          ],
+          "properties": {
+            "@timestamp": { "type": "date" },
+            "timestamp":  { "type": "date",
+                            "format": "yyyy-MM-dd'\''T'\''HH:mm:ss.SSSZ||strict_date_optional_time||epoch_millis" },
+            "full_log":   { "type": "text" },
+            "location":   { "type": "keyword" },
+            "defsiem_site": { "type": "keyword" },
+            "rule": { "properties": {
+                "id":          { "type": "keyword" },
+                "level":       { "type": "integer" },
+                "description": { "type": "text", "fields": { "keyword": { "type": "keyword", "ignore_above": 512 } } },
+                "groups":      { "type": "keyword" },
+                "firedtimes":  { "type": "long" } } },
+            "agent":   { "properties": { "id": { "type": "keyword" }, "name": { "type": "keyword" }, "ip": { "type": "keyword" } } },
+            "manager": { "properties": { "name": { "type": "keyword" } } },
+            "decoder": { "properties": { "name": { "type": "keyword" }, "parent": { "type": "keyword" } } },
+            "data":    { "properties": {
+                "srcip":   { "type": "ip", "ignore_malformed": true },
+                "srcuser": { "type": "keyword" },
+                "dstuser": { "type": "keyword" } } }
+          }
+        }
+      },
+      "_meta": { "managed_by": "defsiem setup_opensearch.sh", "ism_policy": $policy }
+    }' > "${body}"
+
+    sos_call PUT "${SOS_URL}/_index_template/${SOS_TEMPLATE_NAME}" "${body}"
+    sos_ok "Index template '${SOS_TEMPLATE_NAME}' applied to '${SOS_INDEX_PATTERN}' (hot tier, replicas=${SOS_HOT_REPLICAS})."
+}
+
+# Least-privilege writer for the Fluent Bit sidecar (no admin creds in pods).
+sos_dc_push_ingest_identity() {
+    if [[ -z "${DEFSIEM_INGEST_PASSWORD:-}" ]]; then
+        sos_warn "DEFSIEM_INGEST_PASSWORD not exported: skipping ingest user '${SOS_INGEST_USER}'."
+        return 0
+    fi
+    local role="defsiem_alerts_writer" f
+    f="${SOS_TMP}/role.json"
+    jq -n --arg pattern "${SOS_INDEX_PATTERN}" '{
+      "description": "DefSIEM Fluent Bit sidecar: append-only writer for alert indices",
+      "cluster_permissions": [ "cluster_monitor", "cluster_composite_ops", "indices:data/write/bulk" ],
+      "index_permissions": [ {
+        "index_patterns": [ $pattern ],
+        "allowed_actions": [ "create_index", "write", "indices:admin/mapping/put", "indices:data/write/bulk*" ]
+      } ]
+    }' > "${f}"
+    sos_call PUT "${SOS_URL}/_plugins/_security/api/roles/${role}" "${f}"
+
+    f="${SOS_TMP}/user.json"
+    jq -n --arg pw "${DEFSIEM_INGEST_PASSWORD}" \
+        '{ "password": $pw, "backend_roles": [], "description": "DefSIEM Fluent Bit sidecar ingest identity" }' > "${f}"
+    sos_call PUT "${SOS_URL}/_plugins/_security/api/internalusers/${SOS_INGEST_USER}" "${f}"
+    rm -f "${f}"
+
+    f="${SOS_TMP}/mapping.json"
+    jq -n --arg u "${SOS_INGEST_USER}" '{ "users": [ $u ], "backend_roles": [], "hosts": [] }' > "${f}"
+    sos_call PUT "${SOS_URL}/_plugins/_security/api/rolesmapping/${role}" "${f}"
+    sos_ok "Ingest identity '${SOS_INGEST_USER}' mapped to role '${role}'."
+}
+
+sos_dc_build_saved_objects() {
+    local out="$1"
+    jq -n \
+        --arg ip_id "${SOS_INDEX_PATTERN_ID}" \
+        --arg pattern "${SOS_INDEX_PATTERN}" '
+    def ip_ref: [ { "name": "kibanaSavedObjectMeta.searchSourceJSON.index", "type": "index-pattern", "id": $ip_id } ];
+    def vis_search: { "query": { "query": "", "language": "kuery" }, "filter": [],
+                      "indexRefName": "kibanaSavedObjectMeta.searchSourceJSON.index" } | tojson;
+    def count_agg: { "id": "1", "enabled": true, "type": "count", "schema": "metric", "params": {} };
+    def terms_agg($id; $schema; $field; $size): {
+      "id": $id, "enabled": true, "type": "terms", "schema": $schema,
+      "params": { "field": $field, "orderBy": "1", "order": "desc", "size": $size,
+                  "otherBucket": false, "otherBucketLabel": "Other",
+                  "missingBucket": false, "missingBucketLabel": "Missing" } };
+    def vis($id; $title; $desc; $state): {
+      "type": "visualization", "id": $id,
+      "attributes": {
+        "title": $title, "description": $desc, "version": 1,
+        "visState": ($state + { "title": $title } | tojson),
+        "uiStateJSON": "{}",
+        "kibanaSavedObjectMeta": { "searchSourceJSON": vis_search }
+      },
+      "references": ip_ref };
+
+    [
+      {
+        "type": "index-pattern", "id": $ip_id,
+        "attributes": { "title": $pattern, "timeFieldName": "@timestamp" }
+      },
+
+      vis("defsiem-alerts-over-time"; "DefSIEM - Alerts Over Time";
+          "Alert volume per interval, stacked by rule level";
+      {
+        "type": "histogram",
+        "aggs": [
+          count_agg,
+          { "id": "2", "enabled": true, "type": "date_histogram", "schema": "segment",
+            "params": { "field": "@timestamp", "useNormalizedOpenSearchInterval": true,
+                        "scaleMetricValues": false, "interval": "auto", "drop_partials": false,
+                        "min_doc_count": 1, "extended_bounds": {} } },
+          terms_agg("3"; "group"; "rule.level"; 16)
+        ],
+        "params": {
+          "type": "histogram", "grid": { "categoryLines": false },
+          "categoryAxes": [ { "id": "CategoryAxis-1", "type": "category", "position": "bottom", "show": true,
+                              "style": {}, "scale": { "type": "linear" },
+                              "labels": { "show": true, "filter": true, "truncate": 100 }, "title": {} } ],
+          "valueAxes": [ { "id": "ValueAxis-1", "name": "LeftAxis-1", "type": "value", "position": "left", "show": true,
+                           "style": {}, "scale": { "type": "linear", "mode": "normal" },
+                           "labels": { "show": true, "rotate": 0, "filter": false, "truncate": 100 },
+                           "title": { "text": "Alerts" } } ],
+          "seriesParams": [ { "show": true, "type": "histogram", "mode": "stacked",
+                              "data": { "label": "Alerts", "id": "1" }, "valueAxis": "ValueAxis-1",
+                              "drawLinesBetweenPoints": true, "lineWidth": 2, "showCircles": true } ],
+          "addTooltip": true, "addLegend": true, "legendPosition": "right",
+          "times": [], "addTimeMarker": false, "labels": { "show": false },
+          "thresholdLine": { "show": false, "value": 10, "width": 1, "style": "full", "color": "#E7664C" }
+        }
+      }),
+
+      vis("defsiem-rule-levels"; "DefSIEM - Alerts by Rule Level";
+          "Share of alerts per rule severity level";
+      {
+        "type": "pie",
+        "aggs": [ count_agg, terms_agg("2"; "segment"; "rule.level"; 16) ],
+        "params": { "type": "pie", "addTooltip": true, "addLegend": true, "legendPosition": "right",
+                    "isDonut": true,
+                    "labels": { "show": true, "values": true, "last_level": true, "truncate": 100 } }
+      }),
+
+      vis("defsiem-top-rules"; "DefSIEM - Top Triggered Rules";
+          "Most frequent rules (id and description)";
+      {
+        "type": "table",
+        "aggs": [ count_agg,
+                  terms_agg("2"; "bucket"; "rule.id"; 10),
+                  terms_agg("3"; "bucket"; "rule.description.keyword"; 1) ],
+        "params": { "perPage": 10, "showPartialRows": false, "showMetricsAtAllLevels": false,
+                    "showTotal": false, "totalFunc": "sum", "percentageCol": "" }
+      }),
+
+      {
+        "type": "dashboard", "id": "defsiem-overview",
+        "attributes": {
+          "title": "DefSIEM Overview",
+          "description": "DefSIEM alert ingestion overview (provisioned by setup_opensearch.sh)",
+          "version": 1,
+          "timeRestore": true, "timeFrom": "now-24h", "timeTo": "now",
+          "refreshInterval": { "pause": false, "value": 30000 },
+          "optionsJSON": ({ "hidePanelTitles": false, "useMargins": true } | tojson),
+          "panelsJSON": ([
+              { "version": "2.19.1", "panelIndex": "1", "embeddableConfig": {}, "panelRefName": "panel_0",
+                "gridData": { "x": 0,  "y": 0,  "w": 48, "h": 15, "i": "1" } },
+              { "version": "2.19.1", "panelIndex": "2", "embeddableConfig": {}, "panelRefName": "panel_1",
+                "gridData": { "x": 0,  "y": 15, "w": 20, "h": 15, "i": "2" } },
+              { "version": "2.19.1", "panelIndex": "3", "embeddableConfig": {}, "panelRefName": "panel_2",
+                "gridData": { "x": 20, "y": 15, "w": 28, "h": 15, "i": "3" } }
+            ] | tojson),
+          "kibanaSavedObjectMeta": {
+            "searchSourceJSON": ({ "query": { "query": "", "language": "kuery" }, "filter": [] } | tojson)
+          }
+        },
+        "references": [
+          { "name": "panel_0", "type": "visualization", "id": "defsiem-alerts-over-time" },
+          { "name": "panel_1", "type": "visualization", "id": "defsiem-rule-levels" },
+          { "name": "panel_2", "type": "visualization", "id": "defsiem-top-rules" }
+        ]
+      }
+    ]' > "${out}"
+}
+
+sos_dc_push_dashboards() {
+    local -a osd_headers=("osd-xsrf: true" "securitytenant: global")
+    local objects="${SOS_TMP}/saved_objects.json" settings="${SOS_TMP}/osd_settings.json" failed
+
+    sos_wait_for_dashboards
+    sos_dc_build_saved_objects "${objects}"
+
+    sos_call POST "${SOS_DASHBOARDS_URL}/api/saved_objects/_bulk_create?overwrite=true" "${objects}" "${osd_headers[@]}"
+    failed="$(jq '[.saved_objects[] | select(.error != null)] | length' <<<"${SOS_BODY}")"
+    if [[ "${failed}" != "0" ]]; then
+        sos_die "Saved-object import reported ${failed} error(s): $(jq -c '[.saved_objects[] | select(.error != null) | {id, error}]' <<<"${SOS_BODY}")"
+    fi
+    sos_ok "Imported index pattern '${SOS_INDEX_PATTERN}', 3 visualizations and dashboard 'DefSIEM Overview'."
+
+    jq -n --arg id "${SOS_INDEX_PATTERN_ID}" '{ "changes": { "defaultIndex": $id } }' > "${settings}"
+    sos_call POST "${SOS_DASHBOARDS_URL}/api/opensearch-dashboards/settings" "${settings}" "${osd_headers[@]}"
+    sos_ok "Default index pattern set to '${SOS_INDEX_PATTERN_ID}'."
+
+    sos_call GET "${SOS_DASHBOARDS_URL}/api/saved_objects/dashboard/defsiem-overview" "" "${osd_headers[@]}"
+    sos_ok "Verified dashboard 'defsiem-overview' is retrievable."
+}
+
+sos_role_dc() {
+    sos_info "Configuring PRIMARY site (DC) at ${SOS_URL}"
+    sos_wait_for_cluster
+    sos_dc_push_ism_policy
+    sos_dc_push_index_template
+    sos_dc_push_ingest_identity
+    sos_dc_push_dashboards
+    sos_ok "DC site configuration complete."
+}
+
+# =============================================================================
+# DR ROLE
+# =============================================================================
+sos_dr_configure_remote() {
+    local body="${SOS_TMP}/remote.json" a="${SOS_LEADER_ALIAS}"
+    jq -n --arg a "${a}" --arg seeds "${SOS_LEADER_SEEDS}" '
+      { "persistent": {
+          ("cluster.remote." + $a + ".mode"):                     "sniff",
+          ("cluster.remote." + $a + ".seeds"):                    ($seeds | split(",") | map(select(length > 0))),
+          ("cluster.remote." + $a + ".transport.compress"):       true,
+          ("cluster.remote." + $a + ".transport.ping_schedule"):  "30s",
+          ("cluster.remote." + $a + ".skip_unavailable"):         true
+      } }' > "${body}"
+    sos_call PUT "${SOS_URL}/_cluster/settings" "${body}"
+    sos_ok "Remote cluster '${a}' registered (sniff, compressed transport) -> ${SOS_LEADER_SEEDS}"
+}
+
+# WAN protection: throttle bulk recovery and shrink CCR transfer units so a
+# bootstrap or catch-up cannot saturate the DC<->DR link.
+sos_dr_configure_bandwidth() {
+    local body="${SOS_TMP}/ccr_tuning.json"
+    jq -n \
+        --arg rate "${SOS_MAX_BYTES_PER_SEC}" \
+        --arg chunk "${SOS_CHUNK_SIZE}" \
+        --argjson files "${SOS_MAX_FILE_CHUNKS}" \
+        --argjson ops "${SOS_OPS_BATCH_SIZE}" \
+        --argjson readers "${SOS_READERS_PER_SHARD}" '
+      { "persistent": {
+          "indices.recovery.max_bytes_per_sec":                                  $rate,
+          "plugins.replication.follower.index.recovery.chunk_size":              $chunk,
+          "plugins.replication.follower.index.recovery.max_concurrent_file_chunks": $files,
+          "plugins.replication.follower.index.ops_batch_size":                   $ops,
+          "plugins.replication.follower.concurrent_readers_per_shard":           $readers
+      } }' > "${body}"
+    sos_call PUT "${SOS_URL}/_cluster/settings" "${body}"
+    sos_ok "CCR bandwidth guardrails: max_bytes_per_sec=${SOS_MAX_BYTES_PER_SEC}, chunk=${SOS_CHUNK_SIZE}, file_chunks=${SOS_MAX_FILE_CHUNKS}, ops_batch=${SOS_OPS_BATCH_SIZE}, readers/shard=${SOS_READERS_PER_SHARD}"
+}
+
+sos_dr_wait_remote_connected() {
+    local deadline=$(( SECONDS + SOS_TIMEOUT )) connected
+    sos_info "Waiting for mTLS transport link to '${SOS_LEADER_ALIAS}'..."
+    while (( SECONDS < deadline )); do
+        if sos_request GET "${SOS_URL}/_remote/info" && [[ "${SOS_STATUS}" == "200" ]]; then
+            connected="$(jq -r --arg a "${SOS_LEADER_ALIAS}" '.[$a].connected // false' <<<"${SOS_BODY}")"
+            if [[ "${connected}" == "true" ]]; then
+                sos_ok "Remote '${SOS_LEADER_ALIAS}' connected ($(jq -r --arg a "${SOS_LEADER_ALIAS}" '.[$a].num_nodes_connected' <<<"${SOS_BODY}") node connections)."
+                return 0
+            fi
+        fi
+        sleep 5
+    done
+    sos_die "Remote '${SOS_LEADER_ALIAS}' never connected: $(sos_trunc "${SOS_BODY}"). Check nodes_dn / shared CA / NetworkPolicy on 9300."
+}
+
+sos_dr_start_autofollow() {
+    local body="${SOS_TMP}/autofollow.json" existing
+    sos_call GET "${SOS_URL}/_plugins/_replication/autofollow_stats"
+    existing="$(jq -r --arg n "${SOS_AUTOFOLLOW_NAME}" \
+        '[.autofollow_stats[]? | select(.name == $n)] | length' <<<"${SOS_BODY}")"
+    if [[ "${existing}" != "0" ]]; then
+        sos_ok "Auto-follow rule '${SOS_AUTOFOLLOW_NAME}' already active; leaving it untouched."
+        return 0
+    fi
+
+    jq -n \
+        --arg alias "${SOS_LEADER_ALIAS}" \
+        --arg name "${SOS_AUTOFOLLOW_NAME}" \
+        --arg pattern "${SOS_INDEX_PATTERN}" \
+        --arg role "${SOS_CCR_ROLE}" '
+      { "leader_alias": $alias, "name": $name, "pattern": $pattern,
+        "use_roles": { "leader_cluster_role": $role, "follower_cluster_role": $role } }' > "${body}"
+    sos_call POST "${SOS_URL}/_plugins/_replication/_autofollow" "${body}"
+    sos_ok "Auto-follow rule '${SOS_AUTOFOLLOW_NAME}' created: ${SOS_LEADER_ALIAS}:${SOS_INDEX_PATTERN} -> DR"
+}
+
+sos_role_dr() {
+    sos_info "Configuring DISASTER RECOVERY site (DR) at ${SOS_URL}"
+    sos_wait_for_cluster
+    sos_dr_configure_remote
+    sos_dr_configure_bandwidth
+    sos_dr_wait_remote_connected
+    sos_dr_start_autofollow
+    sos_ok "DR site configuration complete."
+}
+
+# =============================================================================
+sos_main() {
+    sos_defaults
+    sos_parse_args "$@"
+    sos_validate
+    sos_require_tools
+    sos_init_http
+    trap 'rm -rf "${SOS_TMP:-/nonexistent}"' EXIT
+    case "${SOS_ROLE}" in
+        dc) sos_role_dc ;;
+        dr) sos_role_dr ;;
+    esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    sos_main "$@"
+fi
