@@ -1,0 +1,231 @@
+# =============================================================================
+# deploy/k8s/dc/30-opensearch-statefulset.yaml - DC 3-node OpenSearch (leader)
+# -----------------------------------------------------------------------------
+# Required Secrets (created by lib/qa_tests.sh, never committed):
+#   opensearch-certs          ca.pem, node.pem, node-key.pem  (CN=opensearch-dc)
+#   opensearch-internal-users internal_users.yml             (bcrypt hashes)
+#   opensearch-credentials    admin-password                 (probe auth)
+# Tier layout: ordinal 0=hot, 1=warm, 2=cold (node.attr.temp) for ISM.
+# =============================================================================
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: opensearch-dc
+  namespace: defsiem-dc
+  labels:
+    app.kubernetes.io/name: opensearch
+    app.kubernetes.io/instance: opensearch-dc
+    app.kubernetes.io/component: opensearch
+    app.kubernetes.io/part-of: defsiem
+    defsiem.io/site: dc
+spec:
+  serviceName: opensearch-dc-headless
+  replicas: 3
+  # All three cluster-manager-eligible nodes must start together to satisfy
+  # cluster.initial_cluster_manager_nodes quorum.
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: opensearch
+      app.kubernetes.io/instance: opensearch-dc
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: opensearch
+        app.kubernetes.io/instance: opensearch-dc
+        app.kubernetes.io/component: opensearch
+        app.kubernetes.io/part-of: defsiem
+        defsiem.io/site: dc
+    spec:
+      terminationGracePeriodSeconds: 120
+      enableServiceLinks: false
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/instance: opensearch-dc
+      initContainers:
+        - name: sysctl-max-map-count
+          image: docker.io/library/busybox:1.36.1
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              current="$(cat /proc/sys/vm/max_map_count)"
+              if [ "${current}" -lt 262144 ]; then
+                sysctl -w vm.max_map_count=262144
+              fi
+              echo "vm.max_map_count=$(cat /proc/sys/vm/max_map_count)"
+          securityContext:
+            privileged: true
+            runAsUser: 0
+        - name: fix-data-permissions
+          image: docker.io/library/busybox:1.36.1
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c", "chown -R 1000:1000 /usr/share/opensearch/data"]
+          securityContext:
+            runAsUser: 0
+          volumeMounts:
+            - name: data
+              mountPath: /usr/share/opensearch/data
+      containers:
+        - name: opensearch
+          image: docker.io/opensearchproject/opensearch:2.19.1
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "/usr/share/opensearch/defsiem/start.sh"]
+          ports:
+            - name: http
+              containerPort: 9200
+              protocol: TCP
+            - name: transport
+              containerPort: 9300
+              protocol: TCP
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            # ---- Resource clamping (CI runner OOM protection) ----------------
+            - name: OPENSEARCH_JAVA_OPTS
+              value: "-Xms512m -Xmx512m"
+            - name: bootstrap.memory_lock
+              value: "true"
+            # ---- Cluster formation -----------------------------------------
+            - name: node.name
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: node.roles
+              value: "cluster_manager,data,ingest,remote_cluster_client"
+            - name: discovery.seed_hosts
+              value: "opensearch-dc-headless.defsiem-dc.svc.cluster.local"
+            - name: cluster.initial_cluster_manager_nodes
+              value: "opensearch-dc-0,opensearch-dc-1,opensearch-dc-2"
+            - name: DEFSIEM_TIER_LAYOUT
+              value: "hot,warm,cold"
+            # ---- WAN bandwidth: compress all transport frames ----------------
+            - name: transport.compress
+              value: "true"
+            # ---- mTLS material (Secret opensearch-certs) --------------------
+            - name: plugins.security.ssl.transport.pemcert_filepath
+              value: "certs/node.pem"
+            - name: plugins.security.ssl.transport.pemkey_filepath
+              value: "certs/node-key.pem"
+            - name: plugins.security.ssl.transport.pemtrustedcas_filepath
+              value: "certs/ca.pem"
+            - name: plugins.security.ssl.http.pemcert_filepath
+              value: "certs/node.pem"
+            - name: plugins.security.ssl.http.pemkey_filepath
+              value: "certs/node-key.pem"
+            - name: plugins.security.ssl.http.pemtrustedcas_filepath
+              value: "certs/ca.pem"
+            # ---- Image behaviour -------------------------------------------
+            - name: DISABLE_INSTALL_DEMO_CONFIG
+              value: "true"
+            - name: OPENSEARCH_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: opensearch-credentials
+                  key: admin-password
+          resources:
+            requests:
+              cpu: 250m
+              memory: 768Mi
+            limits:
+              cpu: "2"
+              memory: 1536Mi
+          securityContext:
+            # Starts as root ONLY to raise RLIMIT_MEMLOCK, then start.sh drops
+            # to uid 1000 via chroot --userspec (capabilities are lost there).
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            capabilities:
+              add: ["IPC_LOCK", "SYS_RESOURCE"]
+          startupProbe:
+            tcpSocket:
+              port: 9200
+            periodSeconds: 10
+            failureThreshold: 60
+          readinessProbe:
+            exec:
+              command:
+                - /bin/bash
+                - -c
+                - >-
+                  curl -sf --max-time 8
+                  --cacert /usr/share/opensearch/config/certs/ca.pem
+                  -u "admin:${OPENSEARCH_ADMIN_PASSWORD}"
+                  "https://localhost:9200/_cluster/health?local=true" >/dev/null
+            periodSeconds: 10
+            timeoutSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            tcpSocket:
+              port: 9300
+            periodSeconds: 20
+            failureThreshold: 6
+          volumeMounts:
+            - name: data
+              mountPath: /usr/share/opensearch/data
+            - name: config
+              mountPath: /usr/share/opensearch/config/opensearch.yml
+              subPath: opensearch.yml
+            - name: bootstrap
+              mountPath: /usr/share/opensearch/defsiem
+            - name: certs
+              mountPath: /usr/share/opensearch/config/certs
+              readOnly: true
+            - name: internal-users
+              mountPath: /usr/share/opensearch/config/opensearch-security/internal_users.yml
+              subPath: internal_users.yml
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: opensearch-dc-config
+            items:
+              - key: opensearch.yml
+                path: opensearch.yml
+        - name: bootstrap
+          configMap:
+            name: opensearch-dc-config
+            defaultMode: 0555
+            items:
+              - key: start.sh
+                path: start.sh
+        - name: certs
+          secret:
+            secretName: opensearch-certs
+            defaultMode: 0440
+            items:
+              - key: ca.pem
+                path: ca.pem
+              - key: node.pem
+                path: node.pem
+              - key: node-key.pem
+                path: node-key.pem
+        - name: internal-users
+          secret:
+            secretName: opensearch-internal-users
+            defaultMode: 0440
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          app.kubernetes.io/instance: opensearch-dc
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 5Gi

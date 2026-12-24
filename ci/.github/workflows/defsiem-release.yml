@@ -1,0 +1,33 @@
+name: DefSIEM Tier-0 Pipeline
+
+on:
+  push:
+    branches: [ "main" ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: [manager, agents, windows]
+    steps:
+      - uses: actions/checkout@v3
+      - name: Install Podman & Prerequisites
+        run: sudo apt-get install -y podman uuid-runtime
+      - name: Execute DefSIEM Build Suite
+        run: sudo ./defsiem_build.sh --target ${{ matrix.target }}
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v3
+        with:
+          name: defsiem-${{ matrix.target }}
+          path: output/
+
+  integration-test:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      - name: Download Artifacts
+        uses: actions/download-artifact@v3
+      - name: Run Deep QA
+        run: sudo ./defsiem_build.sh --target smoke

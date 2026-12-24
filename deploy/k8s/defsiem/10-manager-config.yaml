@@ -1,0 +1,130 @@
+# =============================================================================
+# deploy/k8s/defsiem/10-manager-config.yaml
+# -----------------------------------------------------------------------------
+# defsiem-manager-bootstrap : container entrypoint for the Manager
+# defsiem-fluent-bit        : sidecar pipeline alerts.json -> DC OpenSearch
+# =============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: defsiem-manager-bootstrap
+  namespace: defsiem-dc
+  labels:
+    app.kubernetes.io/name: defsiem-manager
+    app.kubernetes.io/part-of: defsiem
+data:
+  entrypoint.sh: |
+    #!/bin/bash
+    set -euo pipefail
+
+    DEFSIEM_HOME="${DEFSIEM_HOME:-/var/defsiem}"
+    CONF="${DEFSIEM_HOME}/etc/ossec.conf"
+    CONTROL="${DEFSIEM_HOME}/bin/defsiem-control"
+    ALERTS_DIR="${DEFSIEM_HOME}/logs/alerts"
+
+    fatal() { echo "[defsiem-manager] FATAL: $*" >&2; exit 1; }
+    [[ -f "${CONF}" ]]    || fatal "${CONF} not found (is the manager RPM installed?)"
+    [[ -x "${CONTROL}" ]] || fatal "${CONTROL} not found or not executable"
+    [[ -d "${ALERTS_DIR}" ]] || fatal "${ALERTS_DIR} missing (emptyDir not mounted?)"
+
+    # JSON alerts are the contract with the Fluent Bit sidecar.
+    grep -q '<jsonout_output>' "${CONF}" || fatal "<jsonout_output> not present in ${CONF}"
+    sed -i 's|<jsonout_output>[^<]*</jsonout_output>|<jsonout_output>yes</jsonout_output>|' "${CONF}"
+
+    # Alerts are shipped by the sidecar; the built-in indexer connector and the
+    # indexer-backed vulnerability module would only produce connection errors.
+    sed -i '/<indexer>/,/<\/indexer>/ s|<enabled>yes</enabled>|<enabled>no</enabled>|' "${CONF}"
+    sed -i '/<vulnerability-detection>/,/<\/vulnerability-detection>/ s|<enabled>yes</enabled>|<enabled>no</enabled>|' "${CONF}"
+
+    # emptyDir is created root:root 0777; restore package ownership/mode.
+    chown --reference="${DEFSIEM_HOME}/logs" "${ALERTS_DIR}"
+    chmod 0750 "${ALERTS_DIR}"
+
+    shutdown() {
+        echo "[defsiem-manager] SIGTERM received, stopping services..."
+        "${CONTROL}" stop || true
+        exit 0
+    }
+    trap shutdown TERM INT
+
+    "${CONTROL}" start
+    touch "${DEFSIEM_HOME}/logs/ossec.log"
+    tail -F "${DEFSIEM_HOME}/logs/ossec.log" &
+    wait $!
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: defsiem-fluent-bit
+  namespace: defsiem-dc
+  labels:
+    app.kubernetes.io/name: defsiem-manager
+    app.kubernetes.io/component: log-shipper
+    app.kubernetes.io/part-of: defsiem
+data:
+  fluent-bit.conf: |
+    [SERVICE]
+        Flush                     2
+        Grace                     10
+        Log_Level                 info
+        Parsers_File              /fluent-bit/etc/defsiem/parsers.conf
+        HTTP_Server               On
+        HTTP_Listen               0.0.0.0
+        HTTP_Port                 2020
+        Health_Check              On
+        storage.path              /fluent-bit/state/buffer
+        storage.sync              normal
+        storage.checksum          On
+        storage.backlog.mem_limit 16M
+
+    [INPUT]
+        Name              tail
+        Tag               defsiem.alerts
+        Path              /var/defsiem/logs/alerts/alerts.json
+        Parser            defsiem_json
+        DB                /fluent-bit/state/alerts.db
+        DB.locking        true
+        Read_from_Head    true
+        Refresh_Interval  5
+        Rotate_Wait       30
+        Buffer_Chunk_Size 256KB
+        Buffer_Max_Size   4MB
+        Skip_Long_Lines   On
+        Mem_Buf_Limit     64MB
+        storage.type      filesystem
+
+    [FILTER]
+        Name    record_modifier
+        Match   defsiem.alerts
+        Record  defsiem_site dc
+        Record  defsiem_shipper fluent-bit-sidecar
+
+    [OUTPUT]
+        Name                     opensearch
+        Match                    defsiem.alerts
+        Host                     ${OPENSEARCH_HOST}
+        Port                     9200
+        HTTP_User                ${OPENSEARCH_USER}
+        HTTP_Passwd              ${OPENSEARCH_PASSWORD}
+        tls                      On
+        tls.verify               On
+        tls.ca_file              /fluent-bit/certs/ca.pem
+        Logstash_Format          On
+        Logstash_Prefix          defsiem-alerts
+        Logstash_DateFormat      %Y.%m.%d
+        Time_Key                 @timestamp
+        Generate_ID              On
+        Suppress_Type_Name       On
+        Replace_Dots             Off
+        Trace_Error              On
+        Buffer_Size              False
+        Retry_Limit              no_limits
+        storage.total_limit_size 512M
+
+  parsers.conf: |
+    [PARSER]
+        Name        defsiem_json
+        Format      json
+        Time_Key    timestamp
+        Time_Format %Y-%m-%dT%H:%M:%S.%L%z
+        Time_Keep   On

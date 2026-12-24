@@ -1,0 +1,27 @@
+# =============================================================================
+# deploy/k8s/00-namespaces.yaml - Site isolation boundaries
+# -----------------------------------------------------------------------------
+# defsiem-dc : Primary Data Center (OpenSearch leader + Dashboards + DefSIEM)
+# defsiem-dr : Disaster Recovery site (OpenSearch CCR follower)
+# "privileged" PSA level is required by the vm.max_map_count init container and
+# by the memlock bootstrap (IPC_LOCK / SYS_RESOURCE) of the OpenSearch pods.
+# =============================================================================
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: defsiem-dc
+  labels:
+    app.kubernetes.io/part-of: defsiem
+    defsiem.io/site: dc
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/warn: baseline
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: defsiem-dr
+  labels:
+    app.kubernetes.io/part-of: defsiem
+    defsiem.io/site: dr
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/warn: baseline
