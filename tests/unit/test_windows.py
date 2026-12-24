@@ -105,6 +105,17 @@ def test_loopback_source_is_kept_and_summary_has_no_placeholders(engine):
     assert "?" not in a["rule"]["summary"] and "ghost" in a["rule"]["summary"]
 
 
+def test_ntlm_validation_without_address_does_not_create_second_spray_alert():
+    rules = [r for r in load_rules([BUILTIN_RULES], IntelStore()) if r.id == "DS-WIN-1003"]
+    e = Engine(rules)
+    hits = []
+    for i in range(12):
+        hits += e.process(decode(logon_failure(f"x{i}", "127.0.0.1", "0xc0000064"), {"format": "windows_xml"}))
+        hits += e.process(decode(evt(4776, {"TargetUserName": f"x{i}", "Workstation": "WS01", "Status": "0xc0000064"},
+                                     record=900 + i), {"format": "windows_xml"}))
+    assert len(hits) == 1 and hits[0]["source"]["ip"] == "127.0.0.1"
+
+
 def test_rdp_from_inside_is_not_boundary_alert(engine):
     assert "DS-WIN-1006" not in fired(engine, logon_success("alice", "10.20.30.40"))
 

@@ -35,9 +35,10 @@
   match:
     all:
       - {field: event.module, equals: windows}
-      - {field: event.action, in: [logon_failed, kerberos_preauth_failed, credential_validation]}
+      - {field: event.action, in: [logon_failed, kerberos_preauth_failed]}
       - {field: event.outcome, equals: failure}
       - {field: user.name, exists: true}
+      - {field: source.ip, exists: true}   # 4776 (NTLM validation) duplicates 4625 without an address
   threshold: {count: 10, within: 5m, group_by: [source.ip], distinct: user.name, suppress: 15m}
 
 - id: DS-WIN-1004
