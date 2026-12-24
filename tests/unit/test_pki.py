@@ -29,3 +29,19 @@ def test_server_cert_is_not_an_agent_identity(tmp_path):
     assert "defsiem-server" in sans.get_values_for_type(x509.DNSName)
     if os.name != "nt":  # POSIX permission bits; Windows relies on the ProgramData ACL set by install.ps1
         assert (tmp_path / "ca-key.pem").stat().st_mode & 0o777 == 0o600
+
+
+def test_secure_dir_tolerates_foreign_mount_points(tmp_path, monkeypatch):
+    from defsiem import schema
+    own = tmp_path / "own"
+    schema.secure_dir(own)
+    if os.name != "nt":
+        assert own.stat().st_mode & 0o777 == 0o700
+    # Simulate a Kubernetes volume owned by another uid: chmod must not be attempted / must not raise.
+    def deny(*_a, **_k):
+        raise PermissionError(1, "Operation not permitted")
+    monkeypatch.setattr(os, "chmod", deny)
+    if hasattr(os, "geteuid"):
+        monkeypatch.setattr(os, "geteuid", lambda: 4242)
+    schema.secure_dir(tmp_path / "mounted")
+    schema.secure_dir(own)

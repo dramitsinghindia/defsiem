@@ -15,7 +15,6 @@ import asyncio
 import contextlib
 import json
 import logging
-import os
 import signal
 import ssl
 import time
@@ -32,7 +31,7 @@ from ..decoders import decode
 from ..engine import Engine, RuleError, compile_rule, load_rules
 from ..intel import IntelStore
 from ..outputs import Outputs
-from ..schema import Event, get_field, iso_ts, new_id, set_field
+from ..schema import Event, get_field, iso_ts, new_id, secure_dir, set_field
 from ..store import Store
 from .auth import ROLES, TokenIssuer, check_password_policy, hash_password, load_or_create_secret
 
@@ -47,8 +46,7 @@ class DefSIEMServer:
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
         self.data_dir = Path(cfg["data_dir"])
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(self.data_dir, 0o700)
+        secure_dir(self.data_dir)
         tls = cfg["tls"]
         created = pki.ensure_server_pki(tls["ca_cert"], tls["ca_key"], tls["server_cert"], tls["server_key"],
                                         tls["server_sans"])

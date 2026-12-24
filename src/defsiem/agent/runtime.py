@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional
 
 from .. import __version__, pki
 from ..config import Config, split_hostport
+from ..schema import secure_dir
 from .collectors import FileIntegrity, FileTail, Journald, inventory_event, lifecycle_event
 from .spool import Spool
 
@@ -46,8 +47,7 @@ def _client_ctx(cafile: str, certfile: Optional[str] = None, keyfile: Optional[s
 async def enroll(cfg: Config, token: str) -> str:
     """Enroll with the server: the private key is generated locally and never transmitted."""
     p = _paths(cfg)
-    p["dir"].mkdir(parents=True, exist_ok=True)
-    os.chmod(p["dir"], 0o700)
+    secure_dir(p["dir"])
     if not os.path.exists(cfg["ca_cert"]):
         raise RuntimeError(f"server CA certificate {cfg['ca_cert']} not found (distribute it with the installer)")
     key = pki.new_key()

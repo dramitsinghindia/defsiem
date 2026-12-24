@@ -56,6 +56,23 @@ def parse_ts(value: Any) -> Optional[_dt.datetime]:
     return ts if ts.tzinfo else ts.replace(tzinfo=_dt.timezone.utc)
 
 
+def secure_dir(path) -> None:
+    """Create ``path`` and restrict it to the owner when we own it.
+
+    Mount points (Kubernetes volumes, NFS) belong to someone else; their
+    access is governed by the volume's ownership (e.g. fsGroup), so a
+    failing chmod there is expected and not an error.
+    """
+    import os
+    os.makedirs(path, exist_ok=True)
+    owned = not hasattr(os, "geteuid") or os.stat(path).st_uid == os.geteuid()
+    if owned:
+        try:
+            os.chmod(path, 0o700)
+        except (PermissionError, NotImplementedError):
+            pass
+
+
 def new_id() -> str:
     return uuid.uuid4().hex
 
