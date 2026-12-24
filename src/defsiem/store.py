@@ -109,17 +109,24 @@ class Store:
 
     # ----------------------------------------------------------------- alerts
     def insert_alert(self, alert: Dict[str, Any]) -> None:
-        rule = alert.get("rule", {})
-        agent = alert.get("agent", {}) or {}
+        def mapping(value: Any) -> Dict[str, Any]:
+            return value if isinstance(value, dict) else {}
+
+        rule = mapping(alert.get("rule"))
+        agent = mapping(alert.get("agent"))
+        host = mapping(alert.get("host"))
+        source = mapping(alert.get("source"))
+        user = mapping(alert.get("user"))
+        alert_id = str(alert.get("id") or new_id())
+        ts = str(alert.get("@timestamp") or iso_ts())
         self._exec(
             "INSERT OR IGNORE INTO alerts(id, ts, rule_id, rule_name, level, severity, status, agent_id, "
             "agent_name, host, source_ip, user_name, summary, doc, updated) "
             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (alert["id"], alert["@timestamp"], rule.get("id"), rule.get("name"), rule.get("level"),
+            (alert_id, ts, rule.get("id") or "unknown", rule.get("name"), rule.get("level"),
              rule.get("severity"), alert.get("status", "new"), agent.get("id"), agent.get("name"),
-             (alert.get("host") or {}).get("hostname") or (alert.get("host") or {}).get("name"),
-             (alert.get("source") or {}).get("ip"), (alert.get("user") or {}).get("name"),
-             rule.get("summary"), json.dumps(alert, default=str), alert["@timestamp"]))
+             host.get("hostname") or host.get("name"), source.get("ip"), user.get("name"),
+             rule.get("summary"), json.dumps(alert, default=str), ts))
 
     def list_alerts(self, status: Optional[str] = None, severity: Optional[str] = None,
                     rule_id: Optional[str] = None, q: Optional[str] = None, case_id: Optional[str] = None,
@@ -134,9 +141,12 @@ class Store:
             where.append("ts >= ?")
             args.append(since)
         if q:
-            where.append("(summary LIKE ? OR rule_name LIKE ? OR host LIKE ? OR source_ip LIKE ? "
-                         "OR user_name LIKE ? OR agent_name LIKE ?)")
-            args.extend([f"%{q}%"] * 6)
+            escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            like = f"%{escaped}%"
+            where.append("(summary LIKE ? ESCAPE '\\' OR rule_name LIKE ? ESCAPE '\\' OR host LIKE ? ESCAPE '\\' "
+                         "OR source_ip LIKE ? ESCAPE '\\' OR user_name LIKE ? ESCAPE '\\' "
+                         "OR agent_name LIKE ? ESCAPE '\\')")
+            args.extend([like] * 6)
         clause = ("WHERE " + " AND ".join(where)) if where else ""
         total = self._one(f"SELECT COUNT(*) AS n FROM alerts {clause}", args)["n"]
         rows = self._rows(
@@ -244,22 +254,25 @@ class Store:
 
     # ----------------------------------------------------------------- agents
     def create_enrollment_token(self, created_by: str, ttl_hours: int = 24, uses: int = 1,
-                                description: str = "", token: Optional[str] = None) -> str:
+                                description: str = "", token: Optional[str] = None,
+                                replace: bool = True) -> str:
         token = token or secrets.token_urlsafe(32)
         expires = iso_ts(utcnow() + _dt.timedelta(hours=ttl_hours))
-        self._exec("INSERT OR REPLACE INTO enrollment_tokens(id, token_hash, created, created_by, expires, "
+        verb = "INSERT OR REPLACE" if replace else "INSERT OR IGNORE"
+        self._exec(f"{verb} INTO enrollment_tokens(id, token_hash, created, created_by, expires, "
                    "uses_left, description) VALUES (?,?,?,?,?,?,?)",
                    (new_id()[:12], _hash_token(token), iso_ts(), created_by, expires, uses, description))
         return token
 
+    def delete_enrollment_token_hash(self, token_hash: str) -> int:
+        return self._exec("DELETE FROM enrollment_tokens WHERE token_hash = ?", (token_hash,)).rowcount
+
     def consume_enrollment_token(self, token: str) -> bool:
-        with self._lock:
-            row = self._one("SELECT id, expires, uses_left FROM enrollment_tokens WHERE token_hash = ?",
-                            (_hash_token(token),))
-            if not row or row["uses_left"] <= 0 or row["expires"] < iso_ts():
-                return False
-            self._db.execute("UPDATE enrollment_tokens SET uses_left = uses_left - 1 WHERE id = ?", (row["id"],))
-            return True
+        cur = self._exec(
+            "UPDATE enrollment_tokens SET uses_left = uses_left - 1 "
+            "WHERE token_hash = ? AND uses_left > 0 AND expires >= ?",
+            (_hash_token(token), iso_ts()))
+        return cur.rowcount > 0
 
     def list_tokens(self) -> List[Dict[str, Any]]:
         return self._rows("SELECT id, created, created_by, expires, uses_left, description FROM enrollment_tokens "

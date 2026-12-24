@@ -68,6 +68,10 @@ expect_exit 1 "dr requires --leader-seeds" env OPENSEARCH_PASSWORD=x bash "${SOS
 expect_exit 1 "bad bandwidth unit is rejected" env OPENSEARCH_PASSWORD=x bash "${SOS}" --role dr --url https://x --cacert "${CA}" --leader-seeds a:9300 --max-bytes-per-sec fast
 expect_exit 1 "dr-promote refuses without --confirm" env OPENSEARCH_PASSWORD=x bash "${SOS}" --role dr-promote --url https://x --cacert "${CA}"
 expect_output 'irreversible' "dr-promote explains why"
+expect_exit 1 "option without a value is rejected" env OPENSEARCH_PASSWORD=x bash "${SOS}" --role
+expect_output 'requires a value' "missing option value explains why"
+expect_exit 1 "control characters in password are rejected" env OPENSEARCH_PASSWORD=$'bad\npw' bash "${SOS}" --role status --url https://x --cacert "${CA}"
+expect_output 'must not contain control characters' "newline in password is rejected"
 
 # -----------------------------------------------------------------------------
 echo "[pki] shared Root CA + mTLS node certificates"

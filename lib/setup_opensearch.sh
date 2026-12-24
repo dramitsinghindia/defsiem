@@ -125,7 +125,11 @@ USAGE
 }
 
 sos_parse_args() {
+    local value_opts='^(--role|--url|--cacert|--user|--timeout|--dashboards-url|--index-pattern|--events-pattern|--hot-age|--cold-age|--hot-replicas|--warm-replicas|--ingest-user|--leader-alias|--leader-seeds|--ccr-role|--max-bytes-per-sec|--chunk-size|--max-file-chunks|--ops-batch-size|--readers-per-shard)$'
     while [[ $# -gt 0 ]]; do
+        if [[ "$1" =~ ${value_opts} && $# -lt 2 ]]; then
+            sos_die "Option $1 requires a value"
+        fi
         case "$1" in
             --role)              SOS_ROLE="${2:-}"; shift 2 ;;
             --url)               SOS_URL="${2:-}"; shift 2 ;;
@@ -165,6 +169,12 @@ sos_validate() {
     SOS_URL="${SOS_URL%/}"
     [[ -r "${SOS_CACERT}" ]] || sos_die "--cacert '${SOS_CACERT}' is not readable"
     [[ -n "${OPENSEARCH_PASSWORD:-}" ]] || sos_die "OPENSEARCH_PASSWORD must be exported (never pass secrets on argv)"
+    if [[ "${SOS_USER}" =~ [[:cntrl:]] ]]; then
+        sos_die "--user must not contain control characters"
+    fi
+    if [[ "${OPENSEARCH_PASSWORD}" =~ [[:cntrl:]] ]]; then
+        sos_die "OPENSEARCH_PASSWORD must not contain control characters"
+    fi
     [[ "${SOS_TIMEOUT}" =~ ${int_re} ]] || sos_die "--timeout must be an integer"
 
     if [[ "${SOS_ROLE}" == "dc" ]]; then

@@ -32,8 +32,11 @@ class IntelStore:
 
     def add(self, ioc_type: str, value: str, source: str = "", description: str = "",
             expires: str = "") -> None:
-        ioc_type = ioc_type.strip().lower()
-        value = value.strip()
+        ioc_type = str(ioc_type or "").strip().lower()
+        value = str(value or "").strip()
+        source = str(source or "")
+        description = str(description or "")
+        expires = str(expires or "")
         if ioc_type not in TYPES or not value:
             raise ValueError(f"unsupported indicator {ioc_type!r}:{value!r}")
         if expires:
@@ -50,23 +53,43 @@ class IntelStore:
                 key = value.lower() if ioc_type in ("domain", "hash") else value
                 self._exact[ioc_type][key] = meta
 
-    def load_dir(self, path: str) -> int:
-        self.clear()
+    def load_dir(self, path: str, strict: bool = False) -> int:
+        """Replace the indicator set from CSV files under ``path``.
+
+        With ``strict=True`` any unreadable file or malformed row raises
+        ``ValueError`` (used to validate signed bundles before applying them);
+        otherwise bad input is logged and skipped. The current indicators are
+        only swapped in after the whole directory has been parsed.
+        """
+        staged = IntelStore()
         count = 0
         if not os.path.isdir(path):
+            self.clear()
             return 0
         files = sorted(os.path.join(root, n) for root, _d, names in os.walk(path) for n in names
                        if n.endswith(".csv"))
         for full in files:
             name = os.path.relpath(full, path)
-            with open(full, newline="", encoding="utf-8") as fh:
-                for row in csv.DictReader(fh):
-                    try:
-                        self.add(row.get("type", ""), row.get("value", ""), row.get("source", "") or name,
-                                 row.get("description", ""), row.get("expires", ""))
-                        count += 1
-                    except ValueError as exc:
-                        log.warning("intel %s: skipped row: %s", name, exc)
+            try:
+                with open(full, newline="", encoding="utf-8") as fh:
+                    reader = csv.DictReader(fh)
+                    for line_no, row in enumerate(reader, start=2):
+                        try:
+                            staged.add(row.get("type") or "", row.get("value") or "",
+                                       row.get("source") or name, row.get("description") or "",
+                                       row.get("expires") or "")
+                            count += 1
+                        except (ValueError, TypeError) as exc:
+                            if strict:
+                                raise ValueError(f"{name}:{line_no}: {exc}") from exc
+                            log.warning("intel %s:%d: skipped row: %s", name, line_no, exc)
+            except (OSError, UnicodeDecodeError, csv.Error) as exc:
+                if strict:
+                    raise ValueError(f"{name}: {exc}") from exc
+                log.warning("intel %s: skipped unreadable file: %s", name, exc)
+        with self._lock:
+            self._exact = staged._exact
+            self._nets = staged._nets
         log.info("loaded %d indicators from %s", count, path)
         return count
 

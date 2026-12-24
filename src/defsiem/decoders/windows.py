@@ -56,9 +56,12 @@ def _ts(text: Optional[str]) -> Optional[str]:
     m = re.match(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?", text)
     if not m:
         return None
-    ts = _dt.datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=_dt.timezone.utc)
-    if m.group(2):
-        ts = ts.replace(microsecond=int(m.group(2)[:6].ljust(6, "0")))
+    try:
+        ts = _dt.datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=_dt.timezone.utc)
+        if m.group(2):
+            ts = ts.replace(microsecond=int(m.group(2)[:6].ljust(6, "0")))
+    except (ValueError, OverflowError):
+        return None
     return iso_ts(ts)
 
 

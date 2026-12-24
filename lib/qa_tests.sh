@@ -475,7 +475,7 @@ _qa_verify_defsiem_alert() {
 # -----------------------------------------------------------------------------
 _qa_trigger_alert() {
     local line
-    line="$(date '+%b %e %H:%M:%S') ${QA_AGENT_POD} sshd[$((RANDOM + 1000))]: Failed password for invalid user ${QA_MARKER} from 203.0.113.50 port $((RANDOM % 20000 + 40000)) ssh2"
+    line="$(LC_ALL=C date '+%b %e %H:%M:%S') ${QA_AGENT_POD} sshd[$((RANDOM + 1000))]: Failed password for invalid user ${QA_MARKER} from 203.0.113.50 port $((RANDOM % 20000 + 40000)) ssh2"
     # shellcheck disable=SC2016 # $1 is expanded by the remote shell, not here
     _qa_kubectl -n "${QA_NS_DC}" exec "${QA_AGENT_POD}" -c defsiem-agent -- \
         /bin/sh -c 'printf "%s\n" "$1" >> /var/log/secure' _ "${line}"

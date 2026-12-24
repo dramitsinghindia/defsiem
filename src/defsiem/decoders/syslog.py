@@ -35,10 +35,17 @@ def _pri(value: Optional[str]) -> Dict[str, Any]:
 
 def _bsd_ts(text: str, now: Optional[_dt.datetime] = None) -> str:
     now = now or utcnow()
-    parsed = _dt.datetime.strptime(f"{now.year} {' '.join(text.split())}", "%Y %b %d %H:%M:%S")
+    try:
+        parsed = _dt.datetime.strptime(f"{now.year} {' '.join(text.split())}", "%Y %b %d %H:%M:%S")
+    except ValueError:
+        # A corrupt timestamp must not drop the whole log record.
+        return iso_ts(now)
     parsed = parsed.replace(tzinfo=_dt.timezone.utc)
     if parsed - now > _dt.timedelta(days=1):  # December log read in January
-        parsed = parsed.replace(year=now.year - 1)
+        try:
+            parsed = parsed.replace(year=now.year - 1)
+        except ValueError:  # 29 Feb from a leap year in a non-leap year
+            parsed = parsed.replace(year=now.year - 1, day=28)
     return iso_ts(parsed)
 
 

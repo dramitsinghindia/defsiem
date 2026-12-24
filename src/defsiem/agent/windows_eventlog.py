@@ -155,8 +155,10 @@ class EventLogChannel:
             try:
                 for xml in gen:
                     m = _RID.search(xml)
-                    if m:
-                        newest = max(newest, int(m.group(1)))
+                    if not m:
+                        log.warning("event log %s: skipping event without EventRecordID", self.name)
+                        continue
+                    newest = max(newest, int(m.group(1)))
                     batch.append({"raw": xml, "ctx": ctx})
                     if len(batch) >= self.max_per_poll:
                         break

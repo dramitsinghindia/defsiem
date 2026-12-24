@@ -124,13 +124,28 @@ class Journald:
                 entry = json.loads(line)
             except ValueError:
                 continue
-            last = entry.get("__CURSOR", last)
+            if not isinstance(entry, dict):
+                continue
+            cursor_value = entry.get("__CURSOR")
+            if isinstance(cursor_value, str) and cursor_value:
+                last = cursor_value
             msg = entry.get("MESSAGE")
             if isinstance(msg, list):  # binary payloads arrive as byte arrays
-                msg = bytes(msg).decode("utf-8", "replace")
+                try:
+                    if not all(isinstance(b, int) and not isinstance(b, bool) and 0 <= b <= 255 for b in msg):
+                        raise ValueError("not bytes")
+                    msg = bytes(msg).decode("utf-8", "replace")
+                except (TypeError, ValueError):
+                    msg = str(msg)
+            elif msg is not None and not isinstance(msg, str):
+                msg = str(msg)
             if not msg:
                 continue
-            ts = time.gmtime(int(entry.get("__REALTIME_TIMESTAMP", "0")) / 1e6)
+            raw_ts = entry.get("__REALTIME_TIMESTAMP")
+            try:
+                ts = time.gmtime(int(raw_ts) / 1e6) if raw_ts else time.gmtime()
+            except (TypeError, ValueError, OverflowError, OSError):
+                ts = time.gmtime()
             prog = entry.get("SYSLOG_IDENTIFIER") or entry.get("_COMM") or "journal"
             pid = entry.get("_PID") or entry.get("SYSLOG_PID")
             host = entry.get("_HOSTNAME") or socket.gethostname()
@@ -141,11 +156,16 @@ class Journald:
             self.spool.kv_set("journald.cursor", last)
         elif cursor is None:
             # establish a cursor so we don't re-read "now" windows
-            probe = subprocess.run(["journalctl", "--no-pager", "-o", "json", "-n", "1"], capture_output=True,
-                                   text=True, timeout=30, check=False)
+            try:
+                probe = subprocess.run(["journalctl", "--no-pager", "-o", "json", "-n", "1"], capture_output=True,
+                                       text=True, timeout=30, check=False)
+            except (OSError, subprocess.TimeoutExpired):
+                return out
             for line in probe.stdout.splitlines()[-1:]:
                 try:
-                    self.spool.kv_set("journald.cursor", json.loads(line)["__CURSOR"])
+                    entry = json.loads(line)
+                    if isinstance(entry, dict) and isinstance(entry.get("__CURSOR"), str):
+                        self.spool.kv_set("journald.cursor", entry["__CURSOR"])
                 except (ValueError, KeyError):
                     pass
         return out

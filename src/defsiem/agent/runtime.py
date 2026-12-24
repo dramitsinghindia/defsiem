@@ -63,7 +63,10 @@ async def enroll(cfg: Config, token: str) -> str:
         resp = json.loads(await asyncio.wait_for(reader.readline(), timeout=30) or b"{}")
     finally:
         writer.close()
-    if resp.get("type") != "enrolled":
+    if not isinstance(resp, dict):
+        resp = {}
+    if resp.get("type") != "enrolled" or not all(
+            isinstance(resp.get(k), str) and resp.get(k) for k in ("agent_id", "cert", "ca")):
         raise RuntimeError(f"enrollment refused: {resp.get('error', 'no response')}")
     pki.write_private(str(p["key"]), pki.key_pem(key))
     pki.write_public(str(p["cert"]), resp["cert"].encode())
@@ -148,7 +151,10 @@ class Agent:
             pending = None
             if not line:
                 raise ConnectionError("server closed the connection")
-            return json.loads(line)
+            msg = json.loads(line)
+            if not isinstance(msg, dict):
+                raise ValueError("server sent a non-object message")
+            return msg
 
         async def send(msg: Dict[str, Any]) -> Dict[str, Any]:
             writer.write(json.dumps(msg, separators=(",", ":"), default=str).encode() + b"\n")

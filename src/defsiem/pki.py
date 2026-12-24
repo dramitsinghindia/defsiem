@@ -146,14 +146,20 @@ def build_csr(key, agent_name: str) -> bytes:
     return csr.public_bytes(serialization.Encoding.PEM)
 
 
-def sign_agent_csr(ca_key, ca_cert, csr_pem: bytes, agent_id: str, days: int = 397) -> x509.Certificate:
-    """Issue an agent certificate. The subject is set by the server, never by the CSR."""
+def validate_agent_csr(csr_pem: bytes) -> x509.Certificate:
+    """Parse and validate an agent CSR before consuming an enrollment token."""
     csr = x509.load_pem_x509_csr(csr_pem)
     if not csr.is_signature_valid:
         raise ValueError("CSR signature is invalid")
-    pub = csr.public_key()
-    if not isinstance(pub, ec.EllipticCurvePublicKey):
+    if not isinstance(csr.public_key(), ec.EllipticCurvePublicKey):
         raise ValueError("agent keys must be ECDSA")
+    return csr
+
+
+def sign_agent_csr(ca_key, ca_cert, csr_pem: bytes, agent_id: str, days: int = 397) -> x509.Certificate:
+    """Issue an agent certificate. The subject is set by the server, never by the CSR."""
+    csr = validate_agent_csr(csr_pem)
+    pub = csr.public_key()
     subject = x509.Name([
         x509.NameAttribute(NameOID.ORGANIZATION_NAME, ORG),
         x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, AGENT_OU),

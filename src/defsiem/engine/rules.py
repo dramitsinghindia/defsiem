@@ -28,6 +28,7 @@ Correlation alternatives to ``threshold``::
 from __future__ import annotations
 
 import ipaddress
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -51,7 +52,11 @@ class RuleError(ValueError):
 
 
 def parse_duration(value: Any) -> float:
+    if isinstance(value, bool):
+        raise RuleError(f"invalid duration {value!r} (use e.g. 30s, 5m, 1h, 1d)")
     if isinstance(value, (int, float)):
+        if not math.isfinite(value) or value < 0:
+            raise RuleError(f"invalid duration {value!r} (use e.g. 30s, 5m, 1h, 1d)")
         return float(value)
     m = _DUR_RE.match(str(value).strip())
     if not m:
@@ -81,7 +86,12 @@ def compile_condition(node: Any, intel: IntelStore, where: str = "match") -> Mat
     if not isinstance(node, dict) or not node:
         raise RuleError(f"{where}: condition must be a non-empty mapping")
     if "all" in node or "any" in node:
+        if "all" in node and "any" in node:
+            raise RuleError(f"{where}: use either 'all' or 'any', not both")
         key = "all" if "all" in node else "any"
+        extra = set(node) - {key}
+        if extra:
+            raise RuleError(f"{where}.{key}: unexpected keys {sorted(extra)}")
         subs = [compile_condition(n, intel, f"{where}.{key}[{i}]") for i, n in enumerate(_as_list(node[key]))]
         if not subs:
             raise RuleError(f"{where}.{key}: empty list")
@@ -89,23 +99,30 @@ def compile_condition(node: Any, intel: IntelStore, where: str = "match") -> Mat
             return lambda ev, ctx: all(s(ev, ctx) for s in subs)
         return lambda ev, ctx: any(s(ev, ctx) for s in subs)
     if "not" in node:
+        extra = set(node) - {"not"}
+        if extra:
+            raise RuleError(f"{where}.not: unexpected keys {sorted(extra)}")
         sub = compile_condition(node["not"], intel, f"{where}.not")
         return lambda ev, ctx: not sub(ev, ctx)
 
     path = node.get("field")
     ops = [k for k in node if k in LEAF_OPS]
     unknown = set(node) - LEAF_OPS - {"field", "nocase"}
-    if not path or len(ops) != 1 or unknown:
+    if not isinstance(path, str) or not path or len(ops) != 1 or unknown:
         raise RuleError(f"{where}: leaf needs 'field' and exactly one operator of {sorted(LEAF_OPS)}"
                         + (f" (unknown keys: {sorted(unknown)})" if unknown else ""))
     op, arg = ops[0], node[ops[0]]
+    if "nocase" in node and not isinstance(node["nocase"], bool):
+        raise RuleError(f"{where}: 'nocase' must be true or false")
     nocase = bool(node.get("nocase", False))
 
     def norm(v: Any) -> Any:
         return v.lower() if nocase and isinstance(v, str) else v
 
     if op == "exists":
-        want = bool(arg)
+        if not isinstance(arg, bool):
+            raise RuleError(f"{where}: exists expects true or false")
+        want = arg
         return lambda ev, ctx: has_field(ev, path) == want
     if op in ("equals", "not_equals"):
         target = norm(arg)
@@ -116,7 +133,13 @@ def compile_condition(node: Any, intel: IntelStore, where: str = "match") -> Mat
             return hit if positive else not hit
         return _eq
     if op == "in":
-        targets = {norm(a) if isinstance(a, str) else a for a in _as_list(arg)}
+        values = _as_list(arg)
+        if not values:
+            raise RuleError(f"{where}: in needs at least one value")
+        try:
+            targets = {norm(a) if isinstance(a, str) else a for a in values}
+        except TypeError as exc:
+            raise RuleError(f"{where}: in values must be scalars") from exc
         str_targets = {str(t) for t in targets}
         return lambda ev, ctx: any(norm(v) in targets or str(v) in str_targets for v in _values(ev, path))
     if op in ("contains", "startswith", "endswith"):
@@ -204,6 +227,21 @@ class Rule:
                 "kind": self.kind, "enabled": self.enabled, "source": self.source}
 
 
+def _require_int(value: Any, where: str, minimum: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise RuleError(f"{where} must be an integer")
+    if isinstance(value, str):
+        text = value.strip()
+        if not re.fullmatch(r"[+-]?[0-9]+", text):
+            raise RuleError(f"{where} must be an integer")
+        parsed = int(text)
+    else:
+        parsed = value
+    if parsed < minimum:
+        raise RuleError(f"{where} must be >= {minimum}")
+    return parsed
+
+
 def compile_rule(doc: Dict[str, Any], intel: IntelStore, source: str = "") -> Rule:
     if not isinstance(doc, dict):
         raise RuleError(f"{source}: rule must be a mapping")
@@ -216,15 +254,17 @@ def compile_rule(doc: Dict[str, Any], intel: IntelStore, source: str = "") -> Ru
     unknown = set(doc) - known
     if unknown:
         raise RuleError(f"{where}: unknown keys {sorted(unknown)}")
-    try:
-        level = int(doc.get("level", 5))
-    except (TypeError, ValueError) as exc:
-        raise RuleError(f"{where}: level must be an integer") from exc
+    level = _require_int(doc.get("level", 5), f"{where}: level", 0)
     if not 0 <= level <= 15:
         raise RuleError(f"{where}: level must be 0-15")
     if "threshold" in doc and "sequence" in doc:
         raise RuleError(f"{where}: use either threshold or sequence, not both")
     mitre = doc.get("mitre") or {}
+    if not isinstance(mitre, dict):
+        raise RuleError(f"{where}: mitre must be a mapping with tactics/techniques")
+    extra = set(mitre) - {"tactics", "techniques"}
+    if extra:
+        raise RuleError(f"{where}: unknown mitre keys {sorted(extra)}")
     rule = Rule(id=rid, name=str(doc.get("name") or rid), level=level,
                 description=str(doc.get("description", "")), summary=str(doc.get("summary", "")),
                 groups=[str(g) for g in _as_list(doc.get("groups") or [])],
@@ -235,25 +275,36 @@ def compile_rule(doc: Dict[str, Any], intel: IntelStore, source: str = "") -> Ru
                 enabled=bool(doc.get("enabled", True)), source=source, raw=doc)
     if "sequence" in doc:
         seq = doc["sequence"] or {}
+        if not isinstance(seq, dict):
+            raise RuleError(f"{where}: sequence must be a mapping")
+        extra = set(seq) - {"within", "by", "steps"}
+        if extra:
+            raise RuleError(f"{where}: unknown sequence keys {sorted(extra)}")
         steps = seq.get("steps") or []
-        if len(steps) < 2:
+        if not isinstance(steps, list) or len(steps) < 2:
             raise RuleError(f"{where}: sequence needs at least 2 steps")
         rule.sequence = {"within": parse_duration(seq.get("within", "5m")),
                          "by": [str(b) for b in _as_list(seq.get("by") or [])]}
         for i, st in enumerate(steps):
             if not isinstance(st, dict) or "match" not in st:
                 raise RuleError(f"{where}: sequence.steps[{i}] needs 'match'")
+            extra = set(st) - {"match", "count"}
+            if extra:
+                raise RuleError(f"{where}: sequence.steps[{i}] has unknown keys {sorted(extra)}")
             rule.steps.append(Step(compile_condition(st["match"], intel, f"{where}.steps[{i}]"),
-                                   int(st.get("count", 1))))
+                                   _require_int(st.get("count", 1), f"{where}.steps[{i}].count", 1)))
     else:
         if "match" not in doc:
             raise RuleError(f"{where}: 'match' is required")
         rule.matcher = compile_condition(doc["match"], intel, f"{where}.match")
     if "threshold" in doc:
         th = doc["threshold"] or {}
-        count = int(th.get("count", 0))
-        if count < 2:
-            raise RuleError(f"{where}: threshold.count must be >= 2")
+        if not isinstance(th, dict):
+            raise RuleError(f"{where}: threshold must be a mapping")
+        extra = set(th) - {"count", "within", "group_by", "distinct", "suppress"}
+        if extra:
+            raise RuleError(f"{where}: unknown threshold keys {sorted(extra)}")
+        count = _require_int(th.get("count", 0), f"{where}: threshold.count", 2)
         rule.threshold = {"count": count, "within": parse_duration(th.get("within", "1m")),
                           "group_by": [str(g) for g in _as_list(th.get("group_by") or [])],
                           "distinct": str(th["distinct"]) if th.get("distinct") else None}
@@ -263,12 +314,17 @@ def compile_rule(doc: Dict[str, Any], intel: IntelStore, source: str = "") -> Ru
 
 
 def load_documents(path: str) -> Iterable[Dict[str, Any]]:
-    with open(path, "r", encoding="utf-8") as fh:
-        for doc in yaml.safe_load_all(fh):
-            if doc is None:
-                continue
-            for item in _as_list(doc):
-                yield item
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for doc in yaml.safe_load_all(fh):
+                if doc is None:
+                    continue
+                for item in _as_list(doc):
+                    yield item
+    except yaml.YAMLError as exc:
+        raise RuleError(f"{path}: invalid YAML: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise RuleError(f"{path}: not valid UTF-8: {exc}") from exc
 
 
 def load_rules(paths: Iterable[str], intel: IntelStore) -> List[Rule]:

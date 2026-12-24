@@ -9,6 +9,8 @@ from __future__ import annotations
 import datetime as _dt
 import os
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -18,11 +20,11 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .. import __version__
-from ..airgap import BundleError
+from ..airgap import MAX_ARCHIVE_BYTES, BundleError
 from ..engine import RuleError
 from ..schema import iso_ts, utcnow
 from ..store import ALERT_STATUSES, CASE_STATUSES, SEVERITIES
-from .auth import ROLES, role_allows, verify_password
+from .auth import DUMMY_PASSWORD_HASH, ROLES, role_allows, verify_password
 
 CONSOLE_DIR = Path(__file__).resolve().parent / "console"
 SECURITY_HEADERS = {
@@ -36,14 +38,14 @@ SECURITY_HEADERS = {
 
 
 class Login(BaseModel):
-    username: str
-    password: str
+    username: str = Field(max_length=128)
+    password: str = Field(max_length=1024)
 
 
 class AlertUpdate(BaseModel):
     status: Optional[str] = None
-    assignee: Optional[str] = None
-    case_id: Optional[str] = None
+    assignee: Optional[str] = Field(default=None, max_length=100)
+    case_id: Optional[str] = Field(default=None, max_length=100)
 
 
 class Note(BaseModel):
@@ -53,36 +55,40 @@ class Note(BaseModel):
 class CaseIn(BaseModel):
     title: str = Field(min_length=3, max_length=200)
     severity: str = "medium"
-    description: str = ""
-    assignee: Optional[str] = None
-    alert_ids: List[str] = []
+    description: str = Field(default="", max_length=10000)
+    assignee: Optional[str] = Field(default=None, max_length=100)
+    alert_ids: List[str] = Field(default_factory=list, max_length=1000)
 
 
 class CaseUpdate(BaseModel):
-    title: Optional[str] = None
-    description: Optional[str] = None
+    title: Optional[str] = Field(default=None, min_length=3, max_length=200)
+    description: Optional[str] = Field(default=None, max_length=10000)
     severity: Optional[str] = None
     status: Optional[str] = None
-    assignee: Optional[str] = None
-    add_alert_ids: List[str] = []
+    assignee: Optional[str] = Field(default=None, max_length=100)
+    add_alert_ids: List[str] = Field(default_factory=list, max_length=1000)
 
 
 class UserIn(BaseModel):
     username: str = Field(pattern=r"^[a-z][a-z0-9_.-]{2,31}$")
-    password: str
+    password: str = Field(max_length=1024)
     role: str = "analyst"
 
 
 class TokenIn(BaseModel):
     ttl_hours: int = Field(default=24, ge=1, le=24 * 30)
     uses: int = Field(default=1, ge=1, le=10000)
-    description: str = ""
+    description: str = Field(default="", max_length=512)
 
 
 class RuleTest(BaseModel):
-    rule_yaml: Optional[str] = None
+    rule_yaml: Optional[str] = Field(default=None, max_length=512 * 1024)
     rule_id: Optional[str] = None
     logs: List[str] = Field(min_length=1, max_length=10000)
+
+
+LOGIN_MAX_FAILURES = 10
+LOGIN_FAILURE_WINDOW = 900.0
 
 
 def create_app(server) -> FastAPI:  # server: DefSIEMServer
@@ -131,24 +137,58 @@ def create_app(server) -> FastAPI:  # server: DefSIEMServer
 
     @app.get("/metrics", include_in_schema=False, response_class=PlainTextResponse)
     def metrics():
+        def label(value: Any) -> str:
+            return str(value).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
         st = server.status()
-        lines = [f'defsiem_info{{version="{__version__}",site="{st["site"]}"}} 1',
+        lines = [f'defsiem_info{{version="{label(__version__)}",site="{label(st["site"])}"}} 1',
                  f"defsiem_uptime_seconds {st['uptime_seconds']}",
                  f"defsiem_rules_loaded {st['rules']}",
                  f"defsiem_queue_depth {st['queue_depth']}",
                  f"defsiem_agents_connected {st['agents_connected']}"]
         lines += [f"defsiem_{k}_total {v}" for k, v in sorted(st["metrics"].items())]
-        lines += [f'defsiem_intel_indicators{{type="{k}"}} {v}' for k, v in st["intel"].items()]
+        lines += [f'defsiem_intel_indicators{{type="{label(k)}"}} {v}' for k, v in sorted(st["intel"].items())]
         return "\n".join(lines) + "\n"
 
     # -------------------------------------------------------------- auth
+    login_failures: Dict[str, List[float]] = {}
+    login_lock = threading.Lock()
+
+    def _login_blocked(key: str) -> bool:
+        now = time.monotonic()
+        with login_lock:
+            recent = [t for t in login_failures.get(key, []) if now - t < LOGIN_FAILURE_WINDOW]
+            if recent:
+                login_failures[key] = recent
+            else:
+                login_failures.pop(key, None)
+            return len(recent) >= LOGIN_MAX_FAILURES
+
+    def _login_failed(key: str) -> None:
+        now = time.monotonic()
+        with login_lock:
+            recent = [t for t in login_failures.get(key, []) if now - t < LOGIN_FAILURE_WINDOW]
+            recent.append(now)
+            login_failures[key] = recent[-LOGIN_MAX_FAILURES:]
+            if len(login_failures) > 4096:
+                for old in list(login_failures)[:1024]:
+                    if old != key:
+                        login_failures.pop(old, None)
+
     @app.post("/api/v1/auth/login")
     def login(body: Login, request: Request):
         row = store.get_user(body.username)
         ip = request.client.host if request.client else "?"
-        if not row or row["disabled"] or not verify_password(body.password, row["password_hash"]):
+        key = f"{ip}\0{body.username.lower()}"
+        if _login_blocked(key):
+            raise HTTPException(429, "too many failed login attempts; try again later",
+                                headers={"Retry-After": str(int(LOGIN_FAILURE_WINDOW))})
+        valid = verify_password(body.password, row["password_hash"] if row else DUMMY_PASSWORD_HASH)
+        if not row or row["disabled"] or not valid:
+            _login_failed(key)
             store.audit(body.username[:64], "auth.login_failed", ip)
             raise HTTPException(401, "invalid credentials")
+        with login_lock:
+            login_failures.pop(key, None)
         store.touch_login(row["username"])
         store.audit(row["username"], "auth.login", ip)
         return {"token": server.tokens.issue(row["username"], row["role"]), "role": row["role"],
@@ -173,7 +213,7 @@ def create_app(server) -> FastAPI:  # server: DefSIEMServer
     def list_alerts(status: Optional[str] = None, severity: Optional[str] = None, rule_id: Optional[str] = None,
                     q: Optional[str] = None, case_id: Optional[str] = None, hours: Optional[int] = None,
                     limit: int = 100, offset: int = 0, u=Depends(viewer)):
-        since = iso_ts(utcnow() - _dt.timedelta(hours=hours)) if hours else None
+        since = iso_ts(utcnow() - _dt.timedelta(hours=max(1, min(hours, 24 * 90)))) if hours else None
         total, items = store.list_alerts(status, severity, rule_id, q, case_id, since,
                                          max(1, min(limit, 1000)), max(0, offset))
         return {"total": total, "items": items}
@@ -187,7 +227,7 @@ def create_app(server) -> FastAPI:  # server: DefSIEMServer
 
     @app.patch("/api/v1/alerts/{alert_id}")
     def update_alert(alert_id: str, body: AlertUpdate, u=Depends(analyst)):
-        if body.status and body.status not in ALERT_STATUSES:
+        if body.status is not None and body.status not in ALERT_STATUSES:
             raise HTTPException(422, f"status must be one of {ALERT_STATUSES}")
         if body.case_id and not store.get_case(body.case_id):
             raise HTTPException(404, "case not found")
@@ -213,6 +253,9 @@ def create_app(server) -> FastAPI:  # server: DefSIEMServer
     def create_case(body: CaseIn, u=Depends(analyst)):
         if body.severity not in SEVERITIES:
             raise HTTPException(422, f"severity must be one of {SEVERITIES}")
+        for aid in body.alert_ids:
+            if not store.get_alert(aid):
+                raise HTTPException(404, f"alert not found: {aid}")
         case = store.create_case(body.title, body.severity, u["username"], body.description, body.assignee)
         for aid in body.alert_ids:
             store.update_alert(aid, status="in_progress", case_id=case["id"])
@@ -228,10 +271,13 @@ def create_app(server) -> FastAPI:  # server: DefSIEMServer
 
     @app.patch("/api/v1/cases/{case_id}")
     def update_case(case_id: str, body: CaseUpdate, u=Depends(analyst)):
-        if body.status and body.status not in CASE_STATUSES:
+        if body.status is not None and body.status not in CASE_STATUSES:
             raise HTTPException(422, f"status must be one of {CASE_STATUSES}")
-        if body.severity and body.severity not in SEVERITIES:
+        if body.severity is not None and body.severity not in SEVERITIES:
             raise HTTPException(422, f"severity must be one of {SEVERITIES}")
+        for aid in body.add_alert_ids:
+            if not store.get_alert(aid):
+                raise HTTPException(404, f"alert not found: {aid}")
         if not store.update_case(case_id, title=body.title, description=body.description, severity=body.severity,
                                  status=body.status, assignee=body.assignee):
             raise HTTPException(404, "case not found")
@@ -298,16 +344,20 @@ def create_app(server) -> FastAPI:  # server: DefSIEMServer
     async def upload_bundle(file: UploadFile = File(...), u=Depends(admin)):
         fd, path = tempfile.mkstemp(suffix=".tar.gz")
         try:
+            written = 0
             with os.fdopen(fd, "wb") as fh:
                 while chunk := await file.read(1024 * 1024):
+                    written += len(chunk)
+                    if written > MAX_ARCHIVE_BYTES:
+                        raise BundleError("bundle archive exceeds size limit")
                     fh.write(chunk)
             manifest = server.import_bundle(path, u["username"])
-        except BundleError as exc:
+        except (BundleError, RuleError) as exc:
             store.audit(u["username"], "bundle.rejected", file.filename or "", {"error": str(exc)})
             raise HTTPException(422, str(exc))
         finally:
             os.unlink(path)
-        return {k: manifest[k] for k in ("sequence", "created", "description", "signer", "installed")}
+        return {k: manifest.get(k) for k in ("sequence", "created", "description", "signer", "installed")}
 
     # ------------------------------------------------------- users/audit
     @app.get("/api/v1/users")

@@ -111,10 +111,21 @@ def _load_yaml(path: Optional[str]) -> Config:
     return data
 
 
+def _require_mapping(cfg: Config, section: str) -> Dict[str, Any]:
+    value = cfg.get(section)
+    if not isinstance(value, dict):
+        raise ValueError(f"config section '{section}' must be a mapping")
+    return value
+
+
 def load_server_config(path: Optional[str] = None, overrides: Optional[Config] = None) -> Config:
     cfg = merge(copy.deepcopy(SERVER_DEFAULTS), _load_yaml(path))
     if overrides:
+        if not isinstance(overrides, dict):
+            raise ValueError("config overrides must be a mapping")
         cfg = merge(cfg, overrides)
+    for section in ("listen", "tls", "rules", "outputs", "bundles", "auth", "bootstrap", "pipeline", "retention"):
+        _require_mapping(cfg, section)
     data = Path(cfg["data_dir"])
     pki = data / "pki"
     tls = cfg["tls"]
@@ -124,7 +135,12 @@ def load_server_config(path: Optional[str] = None, overrides: Optional[Config] =
     tls["server_key"] = tls["server_key"] or str(pki / "server-key.pem")
     cfg["intel_dir"] = cfg["intel_dir"] or str(data / "intel")
     cfg["auth"]["jwt_secret_file"] = cfg["auth"]["jwt_secret_file"] or str(data / "jwt.secret")
-    cfg["rules"]["dirs"] = list(cfg["rules"]["dirs"]) or [str(data / "rules")]
+    dirs = cfg["rules"].get("dirs", [])
+    if isinstance(dirs, str):
+        dirs = [dirs]
+    if not isinstance(dirs, list) or not all(isinstance(d, str) for d in dirs):
+        raise ValueError("rules.dirs must be a list of directory paths")
+    cfg["rules"]["dirs"] = list(dirs) or [str(data / "rules")]
     return cfg
 
 
@@ -146,16 +162,27 @@ def _platform_agent_defaults() -> Config:
 def load_agent_config(path: Optional[str] = None, overrides: Optional[Config] = None) -> Config:
     cfg = merge(_platform_agent_defaults(), _load_yaml(path))
     if overrides:
+        if not isinstance(overrides, dict):
+            raise ValueError("config overrides must be a mapping")
         cfg = merge(cfg, overrides)
+    for section in ("collect", "batch", "spool"):
+        _require_mapping(cfg, section)
     cfg["name"] = cfg["name"] or socket.gethostname()
     return cfg
 
 
 def split_hostport(value: str, default_port: int = 0) -> tuple:
+    value = str(value).strip()
     host, sep, port = value.rpartition(":")
     if not sep:
         return value, default_port
-    return host.strip("[]") or "0.0.0.0", int(port)
+    try:
+        parsed = int(port)
+    except ValueError as exc:
+        raise ValueError(f"invalid host:port {value!r}") from exc
+    if not 0 <= parsed <= 65535:
+        raise ValueError(f"port out of range in {value!r}")
+    return host.strip("[]") or "0.0.0.0", parsed
 
 
 def read_secret(env: str = "", file: str = "") -> Optional[str]:

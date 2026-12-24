@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import signal
@@ -68,7 +69,7 @@ class DefSIEMServer:
         self._stop: Optional[asyncio.Event] = None
         self._servers: List[Any] = []
         self._connections: Dict[str, asyncio.StreamWriter] = {}
-        self._enroll_failures: Counter = Counter()
+        self._enroll_failures: Dict[str, List[float]] = {}
         self._bootstrap()
 
     # ------------------------------------------------------------- bootstrap
@@ -81,10 +82,19 @@ class DefSIEMServer:
             self.store.audit("system", "user.bootstrap", "admin")
             log.info("bootstrap administrator 'admin' created")
         token = read_secret(env=boot.get("enrollment_token_env", ""))
+        previous = self.store.kv_get("bootstrap.enrollment_token_hash") or None
+        current = hashlib.sha256(token.encode()).hexdigest() if token else None
+        if previous and previous != current:
+            # Rotating or removing the environment secret revokes the old token.
+            self.store.delete_enrollment_token_hash(previous)
+            log.info("bootstrap enrollment token revoked")
         if token:
-            # Long-lived, multi-use token for automated fleets (e.g. Kubernetes). Rotate by changing the secret.
+            # Never reset uses_left/expires for an existing bootstrap token on restart.
             self.store.create_enrollment_token("system", ttl_hours=24 * 365, uses=100000,
-                                               description="bootstrap (environment)", token=token)
+                                               description="bootstrap (environment)", token=token,
+                                               replace=False)
+        if (previous or "") != (current or ""):
+            self.store.kv_set("bootstrap.enrollment_token_hash", current or "")
 
     # ----------------------------------------------------------------- rules
     def rule_paths(self) -> List[str]:
@@ -130,18 +140,30 @@ class DefSIEMServer:
 
     def process(self, kind: str, payload: Any, ctx: Dict[str, Any]) -> List[Event]:
         """Decode/enrich one record and run detection. Synchronous and side-effecting."""
+        if not isinstance(ctx, dict):
+            ctx = {}
         if kind == "raw":
             event = decode(str(payload), ctx)
         else:
+            if not isinstance(payload, dict):
+                raise ValueError("event payload must be a mapping")
             event = dict(payload)
             event.setdefault("@timestamp", iso_ts())
-            ev = event.setdefault("event", {})
+            ev = event.get("event")
+            if not isinstance(ev, dict):
+                ev = {}
+                event["event"] = ev
             ev.setdefault("id", new_id())
             ev.setdefault("kind", "event")
-            for key in ("agent", "host", "observer"):
-                if key in ctx:
-                    event[key] = {**event.get(key, {}), **ctx[key]}
+        for key in ("agent", "host", "observer"):
+            existing = event.get(key)
+            merged = dict(existing) if isinstance(existing, dict) else {}
+            if isinstance(ctx.get(key), dict):
+                merged.update(ctx[key])
+            event[key] = merged
         agent = ctx.get("agent")
+        if not isinstance(agent, dict) or not agent.get("id"):
+            agent = None
         if agent and not get_field(event, "host.hostname"):
             set_field(event, "host.hostname", agent.get("name"))
         set_field(event, "observer.site", self.cfg["site"])
@@ -192,23 +214,23 @@ class DefSIEMServer:
 
     async def handle_agent(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer = (writer.get_extra_info("peername") or ("?", 0))[0]
-        agent = self._peer_agent(writer)
-        if not agent:
-            self.metrics["agent_auth_rejected"] += 1
-            log.warning("agent connection from %s rejected (unknown, revoked or superseded certificate)", peer)
-            with contextlib.suppress(Exception):
-                await self._send(writer, {"type": "error", "error": "unauthorized"})
-                writer.close()
-            return
-        aid = agent["id"]
-        old = self._connections.pop(aid, None)
-        if old:
-            old.close()
-        self._connections[aid] = writer
-        self.store.agent_seen(aid, connected=True, ip=peer)
-        self.store.audit(aid, "agent.connected", aid, {"ip": peer})
-        ctx_agent = {"id": aid, "name": agent["name"], "ip": peer}
+        aid = None
         try:
+            agent = self._peer_agent(writer)
+            if not agent:
+                self.metrics["agent_auth_rejected"] += 1
+                log.warning("agent connection from %s rejected (unknown, revoked or superseded certificate)", peer)
+                with contextlib.suppress(Exception):
+                    await self._send(writer, {"type": "error", "error": "unauthorized"})
+                return
+            aid = agent["id"]
+            old = self._connections.pop(aid, None)
+            if old:
+                old.close()
+            self._connections[aid] = writer
+            self.store.agent_seen(aid, connected=True, ip=peer)
+            self.store.audit(aid, "agent.connected", aid, {"ip": peer})
+            ctx_agent = {"id": aid, "name": agent["name"], "ip": peer}
             while True:
                 line = await reader.readline()
                 if not line:
@@ -218,9 +240,14 @@ class DefSIEMServer:
                 except ValueError:
                     await self._send(writer, {"type": "error", "error": "malformed json"})
                     continue
+                if not isinstance(msg, dict):
+                    await self._send(writer, {"type": "error", "error": "malformed message"})
+                    continue
                 mtype = msg.get("type")
                 if mtype == "hello":
-                    info = msg.get("agent", {})
+                    info = msg.get("agent")
+                    if not isinstance(info, dict):
+                        info = {}
                     self.store.agent_seen(aid, version=info.get("version"), os=info.get("os"))
                     await self._send(writer, {"type": "welcome", "agent_id": aid, "server_time": iso_ts(),
                                               "server_version": __version__})
@@ -236,7 +263,11 @@ class DefSIEMServer:
                         await self._send(writer, {"type": "error", "error": "unauthorized"})
                         break
                     records = msg.get("records") or []
-                    if not isinstance(records, list) or len(records) > MAX_BATCH:
+                    if (not isinstance(records, list) or len(records) > MAX_BATCH or
+                            any(not isinstance(rec, dict) or
+                                (rec.get("ctx") is not None and not isinstance(rec.get("ctx"), dict)) or
+                                ("raw" not in rec and not isinstance(rec.get("event"), dict))
+                                for rec in records)):
                         await self._send(writer, {"type": "error", "seq": seq, "error": "invalid batch"})
                         continue
                     if self.capacity() < len(records):
@@ -260,37 +291,77 @@ class DefSIEMServer:
         except asyncio.LimitOverrunError:
             log.warning("agent %s sent an oversized frame", aid)
         finally:
-            if self._connections.get(aid) is writer:
+            if aid is not None and self._connections.get(aid) is writer:
                 del self._connections[aid]
                 self.store.agent_seen(aid, connected=False)
             with contextlib.suppress(Exception):
                 writer.close()
 
     # ------------------------------------------------------------ enrollment
+    ENROLL_MAX_FAILURES = 10
+    ENROLL_FAILURE_WINDOW = 900.0
+
+    def _enroll_blocked(self, peer: str) -> bool:
+        now = time.monotonic()
+        recent = [t for t in self._enroll_failures.get(peer, []) if now - t < self.ENROLL_FAILURE_WINDOW]
+        if recent:
+            self._enroll_failures[peer] = recent
+        else:
+            self._enroll_failures.pop(peer, None)
+        return len(recent) >= self.ENROLL_MAX_FAILURES
+
+    def _enroll_failed(self, peer: str) -> None:
+        now = time.monotonic()
+        recent = [t for t in self._enroll_failures.get(peer, []) if now - t < self.ENROLL_FAILURE_WINDOW]
+        recent.append(now)
+        self._enroll_failures[peer] = recent[-self.ENROLL_MAX_FAILURES:]
+        if len(self._enroll_failures) > 4096:
+            for key in list(self._enroll_failures)[:1024]:
+                if key != peer:
+                    self._enroll_failures.pop(key, None)
+
     async def handle_enroll(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer = (writer.get_extra_info("peername") or ("?", 0))[0]
         try:
-            if self._enroll_failures[peer] >= 10:
+            if self._enroll_blocked(peer):
                 await self._send(writer, {"type": "error", "error": "too many failed attempts"})
                 return
             line = await asyncio.wait_for(reader.readline(), timeout=30)
-            msg = json.loads(line or b"{}")
-            name = str(msg.get("name", ""))[:128].strip()
-            if msg.get("type") != "enroll" or not name or not msg.get("csr"):
+            try:
+                msg = json.loads(line or b"{}")
+            except ValueError:
+                await self._send(writer, {"type": "error", "error": "malformed json"})
+                return
+            if not isinstance(msg, dict):
                 await self._send(writer, {"type": "error", "error": "expected enroll message with name and csr"})
                 return
-            if not self.store.consume_enrollment_token(str(msg.get("token", ""))):
-                self._enroll_failures[peer] += 1
+            name = str(msg.get("name", ""))[:128].strip()
+            csr_pem = msg.get("csr")
+            if (msg.get("type") != "enroll" or not name or not isinstance(csr_pem, str)
+                    or not csr_pem.strip()):
+                await self._send(writer, {"type": "error", "error": "expected enroll message with name and csr"})
+                return
+            try:
+                pki.validate_agent_csr(csr_pem.encode())
+            except (ValueError, TypeError) as exc:
+                await self._send(writer, {"type": "error", "error": f"invalid csr: {exc}"})
+                return
+            token = msg.get("token")
+            if not isinstance(token, str) or not self.store.consume_enrollment_token(token):
+                self._enroll_failed(peer)
                 self.store.audit(peer, "agent.enroll_denied", name)
                 await self._send(writer, {"type": "error", "error": "invalid or expired enrollment token"})
                 return
+            self._enroll_failures.pop(peer, None)
             agent_id = "agt-" + new_id()[:16]
-            cert = pki.sign_agent_csr(self.ca_key, self.ca_cert, str(msg["csr"]).encode(), agent_id)
+            cert = pki.sign_agent_csr(self.ca_key, self.ca_cert, csr_pem.encode(), agent_id)
             self.store.register_agent(agent_id, name, pki.fingerprint(cert), peer)
             self.store.audit(peer, "agent.enrolled", agent_id, {"name": name})
             log.info("enrolled agent %s (%s) from %s", agent_id, name, peer)
             await self._send(writer, {"type": "enrolled", "agent_id": agent_id,
                                       "cert": pki.cert_pem(cert).decode(), "ca": pki.cert_pem(self.ca_cert).decode()})
+        except asyncio.LimitOverrunError:
+            log.warning("enrollment from %s sent an oversized frame", peer)
         except (ValueError, asyncio.TimeoutError, ConnectionError, ssl.SSLError) as exc:
             with contextlib.suppress(Exception):
                 await self._send(writer, {"type": "error", "error": f"enrollment failed: {exc}"})
@@ -336,8 +407,11 @@ class DefSIEMServer:
     def _validate_bundle_rules(self, files: Dict[str, bytes]) -> None:
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
             for rel, data in files.items():
-                dst = Path(tmp) / rel
+                dst = (root / rel).resolve()
+                if root not in dst.parents:
+                    raise BundleError(f"unsafe bundle rule path {rel!r}")
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 dst.write_bytes(data)
             try:
@@ -345,27 +419,53 @@ class DefSIEMServer:
             except (RuleError, ValueError) as exc:
                 raise BundleError(f"bundle contains an invalid rule: {exc}") from exc
 
+    def _validate_bundle_intel(self, files: Dict[str, bytes]) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for rel, data in files.items():
+                dst = (root / rel).resolve()
+                if root not in dst.parents:
+                    raise BundleError(f"unsafe bundle intel path {rel!r}")
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(data)
+            try:
+                IntelStore().load_dir(tmp, strict=True)
+            except (ValueError, OSError) as exc:
+                raise BundleError(f"bundle contains invalid intel: {exc}") from exc
+
     def import_bundle(self, path: str, actor: str) -> Dict[str, Any]:
         trusted = load_public_keys(self.cfg["bundles"]["trust_keys"])
         last = int(self.store.kv_get("bundle.sequence", "0") or 0)
         manifest = apply_bundle(path, trusted, last, self.cfg["rules"]["dirs"][0], self.cfg["intel_dir"],
-                                str(self.data_dir / "packages"), validate_rules=self._validate_bundle_rules)
-        self.store.kv_set("bundle.sequence", str(manifest["sequence"]))
-        self.store.kv_set("bundle.last", json.dumps({k: manifest[k] for k in
-                                                     ("sequence", "created", "description", "signer", "installed")}))
+                                str(self.data_dir / "packages"), validate_rules=self._validate_bundle_rules,
+                                validate_intel=self._validate_bundle_intel)
         if "intel" in manifest["installed"]:
             self.reload_intel()
         self.reload_rules()  # rules reference intel; reload either way
+        # Record the applied sequence only after the new content is live.
+        self.store.kv_set("bundle.sequence", str(manifest["sequence"]))
+        self.store.kv_set("bundle.last", json.dumps({k: manifest.get(k) for k in
+                                                     ("sequence", "created", "description", "signer", "installed")}))
         self.store.audit(actor, "bundle.imported", str(manifest["sequence"]),
                          {"signer": manifest["signer"], "sections": manifest["installed"]})
         return manifest
 
     # ---------------------------------------------------------- rule testing
+    MAX_RULE_TEST_LOG_BYTES = 4 * 1024 * 1024
+
     def test_rule(self, rule_yaml: Optional[str], rule_id: Optional[str], lines: List[str]) -> Dict[str, Any]:
         if rule_yaml:
+            if len(rule_yaml) > 512 * 1024:
+                raise RuleError("rule YAML exceeds size limit")
             import yaml
-            docs = [d for d in yaml.safe_load_all(rule_yaml) if d]
+            try:
+                docs = [d for d in yaml.safe_load_all(rule_yaml) if d]
+            except yaml.YAMLError as exc:
+                raise RuleError(f"invalid YAML: {exc}") from exc
             docs = [x for d in docs for x in (d if isinstance(d, list) else [d])]
+            if len(docs) > 100:
+                raise RuleError("too many rules in one test request")
             rules = [compile_rule(d, self.intel, "test") for d in docs]
         else:
             rules = [r for r in self.engine.rules if r.id == rule_id]
@@ -373,7 +473,13 @@ class DefSIEMServer:
                 raise RuleError(f"rule {rule_id} not found")
         engine = Engine(rules, self.intel, site=self.cfg["site"])
         events, alerts = [], []
+        total = 0
         for line in lines[:10000]:
+            if not isinstance(line, str):
+                line = str(line)
+            total += len(line)
+            if len(line) > MAX_LINE or total > self.MAX_RULE_TEST_LOG_BYTES:
+                raise RuleError("test logs exceed size limit")
             ev = decode(line, {"format": "auto"})
             events.append(ev)
             alerts.extend(engine.process(ev))
@@ -402,27 +508,41 @@ class DefSIEMServer:
         loop = asyncio.get_running_loop()
         listen = self.cfg["listen"]
         self._tasks = [loop.create_task(self._worker()), loop.create_task(self._housekeeping())]
-        self.outputs.start()
-        if listen.get("agents"):
-            host, port = split_hostport(listen["agents"])
-            self._servers.append(await asyncio.start_server(self.handle_agent, host, port,
-                                                            ssl=self.ssl_context(True), limit=MAX_LINE))
-            log.info("agent channel (mTLS) on %s:%d", host, port)
-        if listen.get("enrollment"):
-            host, port = split_hostport(listen["enrollment"])
-            self._servers.append(await asyncio.start_server(self.handle_enroll, host, port,
-                                                            ssl=self.ssl_context(False), limit=1024 * 1024))
-            log.info("enrollment (TLS) on %s:%d", host, port)
-        if listen.get("syslog_tcp"):
-            host, port = split_hostport(listen["syslog_tcp"])
-            self._servers.append(await asyncio.start_server(self.handle_syslog_tcp, host, port, limit=MAX_LINE))
-            log.info("syslog tcp on %s:%d", host, port)
-        if listen.get("syslog_udp"):
-            host, port = split_hostport(listen["syslog_udp"])
-            transport, _ = await loop.create_datagram_endpoint(lambda: self._SyslogUDP(self),
-                                                               local_addr=(host, port))
-            self._servers.append(transport)
-            log.info("syslog udp on %s:%d", host, port)
+        self._servers = []
+        try:
+            self.outputs.start()
+            if listen.get("agents"):
+                host, port = split_hostport(listen["agents"])
+                self._servers.append(await asyncio.start_server(self.handle_agent, host, port,
+                                                                ssl=self.ssl_context(True), limit=MAX_LINE))
+                log.info("agent channel (mTLS) on %s:%d", host, port)
+            if listen.get("enrollment"):
+                host, port = split_hostport(listen["enrollment"])
+                self._servers.append(await asyncio.start_server(self.handle_enroll, host, port,
+                                                                ssl=self.ssl_context(False), limit=1024 * 1024))
+                log.info("enrollment (TLS) on %s:%d", host, port)
+            if listen.get("syslog_tcp"):
+                host, port = split_hostport(listen["syslog_tcp"])
+                self._servers.append(await asyncio.start_server(self.handle_syslog_tcp, host, port, limit=MAX_LINE))
+                log.info("syslog tcp on %s:%d", host, port)
+            if listen.get("syslog_udp"):
+                host, port = split_hostport(listen["syslog_udp"])
+                transport, _ = await loop.create_datagram_endpoint(lambda: self._SyslogUDP(self),
+                                                                   local_addr=(host, port))
+                self._servers.append(transport)
+                log.info("syslog udp on %s:%d", host, port)
+        except Exception:
+            for srv in self._servers:
+                with contextlib.suppress(Exception):
+                    srv.close()
+            self._servers = []
+            for task in self._tasks:
+                task.cancel()
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+            self._tasks = []
+            with contextlib.suppress(Exception):
+                await self.outputs.close()
+            raise
 
     def bound_port(self, index: int) -> int:
         srv = self._servers[index]
@@ -430,12 +550,23 @@ class DefSIEMServer:
 
     async def stop(self) -> None:
         for srv in self._servers:
-            srv.close()
-        for task in getattr(self, "_tasks", []):
-            task.cancel()
+            with contextlib.suppress(Exception):
+                srv.close()
+        self._servers = []
+        for writer in list(self._connections.values()):
+            with contextlib.suppress(Exception):
+                writer.close()
+        self._connections.clear()
+        # Let the workers drain queued records before cancelling them.
         if self.queue is not None:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(self.queue.join(), timeout=10)
+        tasks = getattr(self, "_tasks", [])
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._tasks = []
         await self.outputs.close()
         self.store.reset_connections()
 
@@ -444,28 +575,40 @@ class DefSIEMServer:
         from .api import create_app
 
         await self.start()
-        host, port = split_hostport(self.cfg["listen"]["api"])
-        tls = self.cfg["tls"]
-        ucfg = uvicorn.Config(create_app(self), host=host, port=port, log_level="warning",
-                              ssl_certfile=tls["server_cert"] if tls.get("api_tls", True) else None,
-                              ssl_keyfile=tls["server_key"] if tls.get("api_tls", True) else None,
-                              proxy_headers=False, server_header=False)
-        api = uvicorn.Server(ucfg)
-        api.install_signal_handlers = lambda: None  # we own signals
-        loop = asyncio.get_running_loop()
-        assert self._stop is not None
-        for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            host, port = split_hostport(self.cfg["listen"]["api"])
+            tls = self.cfg["tls"]
+            ucfg = uvicorn.Config(create_app(self), host=host, port=port, log_level="warning",
+                                  ssl_certfile=tls["server_cert"] if tls.get("api_tls", True) else None,
+                                  ssl_keyfile=tls["server_key"] if tls.get("api_tls", True) else None,
+                                  proxy_headers=False, server_header=False)
+            api = uvicorn.Server(ucfg)
+            api.install_signal_handlers = lambda: None  # we own signals
+            loop = asyncio.get_running_loop()
+            assert self._stop is not None
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                try:
+                    loop.add_signal_handler(sig, self._stop.set)
+                except (NotImplementedError, RuntimeError):  # Windows event loops
+                    signal.signal(sig, lambda *_: loop.call_soon_threadsafe(self._stop.set))
+            api_task = loop.create_task(api.serve())
+            stop_task = loop.create_task(self._stop.wait())
+            log.info("DefSIEM server %s (site=%s) ready; API on https://%s:%d", __version__, self.cfg["site"],
+                     host, port)
             try:
-                loop.add_signal_handler(sig, self._stop.set)
-            except (NotImplementedError, RuntimeError):  # Windows event loops
-                signal.signal(sig, lambda *_: loop.call_soon_threadsafe(self._stop.set))
-        api_task = loop.create_task(api.serve())
-        log.info("DefSIEM server %s (site=%s) ready; API on https://%s:%d", __version__, self.cfg["site"], host, port)
-        await self._stop.wait()
-        log.info("shutting down")
-        api.should_exit = True
-        await api_task
-        await self.stop()
+                await asyncio.wait({stop_task, api_task}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                if not stop_task.done():
+                    stop_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await stop_task
+            if not api_task.done():
+                log.info("shutting down")
+                api.should_exit = True
+            # Propagate an API bind/serve failure; otherwise wait for a graceful uvicorn exit.
+            await api_task
+        finally:
+            await self.stop()
 
     # --------------------------------------------------------------- helpers
     def add_user(self, username: str, password: str, role: str, actor: str) -> None:

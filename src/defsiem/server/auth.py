@@ -45,6 +45,11 @@ def check_password_policy(password: str) -> None:
         raise ValueError("password needs at least three of: lower case, upper case, digit, symbol")
 
 
+# Fixed valid hash so logins for unknown/disabled accounts still perform the
+# same scrypt work, avoiding username enumeration through response timing.
+DUMMY_PASSWORD_HASH = hash_password("defsiem-dummy-password")
+
+
 def role_allows(role: str, required: str) -> bool:
     return _RANK.get(role, -1) >= _RANK[required]
 
@@ -54,6 +59,10 @@ def load_or_create_secret(path: str) -> bytes:
         with open(path, "rb") as fh:
             data = fh.read().strip()
         if len(data) >= 32:
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
             return data
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     data = secrets.token_hex(32).encode()

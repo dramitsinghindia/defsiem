@@ -33,8 +33,9 @@ def _secret(env: str, file: Optional[str], prompt: str) -> str:
     if file:
         with open(file, encoding="utf-8") as fh:
             return fh.read().strip()
-    if os.environ.get(env):
-        return os.environ[env]
+    raw = os.environ.get(env, "")
+    if raw.strip():
+        return raw.strip()
     if sys.stdin.isatty():
         return getpass.getpass(prompt)
     raise SystemExit(f"error: provide ${env} or a --*-file (secrets are never accepted as arguments)")
@@ -111,7 +112,7 @@ def cmd_bundle_import(a) -> int:
     srv = _server(a)
     try:
         m = srv.import_bundle(a.bundle, actor="cli")
-    except BundleError as exc:
+    except (BundleError, ValueError) as exc:
         print(f"REJECTED: {exc}", file=sys.stderr)
         return 2
     print(json.dumps({k: m[k] for k in ("sequence", "created", "description", "signer", "installed")}, indent=2))

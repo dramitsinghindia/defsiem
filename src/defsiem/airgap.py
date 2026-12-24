@@ -15,6 +15,7 @@ applied bundle (replay / rollback) rejects the bundle.
 """
 from __future__ import annotations
 
+import gzip
 import hashlib
 import io
 import json
@@ -24,7 +25,7 @@ import tarfile
 import tempfile
 import time
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Tuple
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
@@ -33,7 +34,12 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 FORMAT = "defsiem-bundle/1"
 SECTIONS = ("rules", "intel", "packages")
 MAX_MEMBER_BYTES = 512 * 1024 * 1024
+MAX_TOTAL_BYTES = 1024 * 1024 * 1024
+MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024
+MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 MAX_MEMBERS = 20000
+_WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {
+    f"{prefix}{suffix}" for prefix in ("COM", "LPT") for suffix in "123456789"}
 
 
 class BundleError(ValueError):
@@ -89,7 +95,10 @@ def _collect(section: str, src: Optional[str]) -> Dict[str, bytes]:
         raise BundleError(f"{section} source {src} is not a directory")
     for path in sorted(base.rglob("*")):
         if path.is_file() and not path.name.startswith("."):
-            files[f"{section}/{path.relative_to(base).as_posix()}"] = path.read_bytes()
+            name = f"{section}/{path.relative_to(base).as_posix()}"
+            if not _safe_name(name):
+                raise BundleError(f"{section} source contains an unsafe file name: {name!r}")
+            files[name] = path.read_bytes()
     return files
 
 
@@ -97,6 +106,14 @@ def create_bundle(output: str, private_key: str, sequence: int, rules_dir: Optio
                   intel_dir: Optional[str] = None, packages_dir: Optional[str] = None,
                   description: str = "") -> Dict:
     key = load_private(private_key)
+    if isinstance(sequence, bool):
+        raise BundleError("bundle sequence must be a non-negative integer")
+    try:
+        sequence = int(sequence)
+    except (TypeError, ValueError) as exc:
+        raise BundleError("bundle sequence must be a non-negative integer") from exc
+    if sequence < 0:
+        raise BundleError("bundle sequence must be a non-negative integer")
     files: Dict[str, bytes] = {}
     for section, src in (("rules", rules_dir), ("intel", intel_dir), ("packages", packages_dir)):
         files.update(_collect(section, src))
@@ -104,7 +121,7 @@ def create_bundle(output: str, private_key: str, sequence: int, rules_dir: Optio
         raise BundleError("bundle would be empty: give --rules, --intel and/or --packages")
     manifest = {
         "format": FORMAT,
-        "sequence": int(sequence),
+        "sequence": sequence,
         "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "description": description,
         "signer": key_id(key.public_key()),
@@ -115,25 +132,37 @@ def create_bundle(output: str, private_key: str, sequence: int, rules_dir: Optio
     members = {"manifest.json": manifest_bytes, "manifest.sig": key.sign(manifest_bytes)}
     members.update(files)
     os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
-    with tarfile.open(output, "w:gz", format=tarfile.PAX_FORMAT) as tar:
-        for name in ["manifest.json", "manifest.sig"] + sorted(files):
-            info = tarfile.TarInfo(name)
-            info.size = len(members[name])
-            info.mtime = 0
-            info.mode = 0o644
-            info.uid = info.gid = 0
-            info.uname = info.gname = "root"
-            tar.addfile(info, io.BytesIO(members[name]))
+    with open(output, "wb") as raw:
+        # Fixed gzip metadata keeps the archive reproducible and independent of its filename.
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz:
+            with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tar:
+                for name in ["manifest.json", "manifest.sig"] + sorted(files):
+                    info = tarfile.TarInfo(name)
+                    info.size = len(members[name])
+                    info.mtime = 0
+                    info.mode = 0o644
+                    info.uid = info.gid = 0
+                    info.uname = info.gname = "root"
+                    tar.addfile(info, io.BytesIO(members[name]))
     manifest["bundle_sha256"] = _sha256(Path(output).read_bytes())
     return manifest
+
+
+def _safe_part(part: str) -> bool:
+    if not part or part in (".", "..") or part[-1] in (" ", "."):
+        return False
+    if any(ord(c) < 32 or c in '<>:"|?*\\' for c in part):
+        return False
+    return part.split(".", 1)[0].upper() not in _WINDOWS_RESERVED
 
 
 def _safe_name(name: str) -> bool:
     if not name or name.startswith("/") or "\\" in name:
         return False
     parts = name.split("/")
-    return ".." not in parts and "" not in parts and (name in ("manifest.json", "manifest.sig")
-                                                       or parts[0] in SECTIONS)
+    if not all(_safe_part(part) for part in parts):
+        return False
+    return name in ("manifest.json", "manifest.sig") or parts[0] in SECTIONS
 
 
 def read_bundle(path: str, trusted: Dict[str, Ed25519PublicKey]) -> tuple:
@@ -142,26 +171,45 @@ def read_bundle(path: str, trusted: Dict[str, Ed25519PublicKey]) -> tuple:
         raise BundleError("no trusted bundle signing keys are configured")
     contents: Dict[str, bytes] = {}
     try:
+        if os.path.getsize(path) > MAX_ARCHIVE_BYTES:
+            raise BundleError("bundle archive exceeds size limit")
         with tarfile.open(path, "r:gz") as tar:
-            members = tar.getmembers()
-            if len(members) > MAX_MEMBERS:
-                raise BundleError("too many members")
-            for m in members:
+            total = 0
+            count = 0
+            for m in tar:
+                count += 1
+                if count > MAX_MEMBERS:
+                    raise BundleError("too many members")
                 if not m.isfile() or not _safe_name(m.name):
                     raise BundleError(f"unsafe bundle member {m.name!r}")
                 if m.size > MAX_MEMBER_BYTES:
                     raise BundleError(f"member {m.name} exceeds size limit")
+                total += m.size
+                if total > MAX_TOTAL_BYTES:
+                    raise BundleError("bundle exceeds uncompressed size limit")
                 if m.name in contents:
                     raise BundleError(f"duplicate member {m.name}")
                 fh = tar.extractfile(m)
-                contents[m.name] = fh.read() if fh else b""
-    except (tarfile.TarError, OSError, EOFError) as exc:
+                data = fh.read() if fh else b""
+                if len(data) != m.size:
+                    raise BundleError(f"truncated member {m.name}")
+                contents[m.name] = data
+    except BundleError:
+        raise
+    except (tarfile.TarError, OSError, EOFError, ValueError) as exc:
         raise BundleError(f"not a readable bundle: {exc}") from exc
     try:
         manifest_bytes, sig = contents.pop("manifest.json"), contents.pop("manifest.sig")
     except KeyError as exc:
         raise BundleError("bundle is missing manifest.json or manifest.sig") from exc
-    manifest = json.loads(manifest_bytes)
+    if len(manifest_bytes) > MAX_MANIFEST_BYTES:
+        raise BundleError("manifest.json exceeds size limit")
+    try:
+        manifest = json.loads(manifest_bytes)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise BundleError(f"manifest.json is not valid JSON: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise BundleError("manifest.json must be a JSON object")
     if manifest.get("format") != FORMAT:
         raise BundleError(f"unsupported bundle format {manifest.get('format')!r}")
     pub = trusted.get(str(manifest.get("signer")))
@@ -171,43 +219,95 @@ def read_bundle(path: str, trusted: Dict[str, Ed25519PublicKey]) -> tuple:
         pub.verify(sig, manifest_bytes)
     except InvalidSignature as exc:
         raise BundleError("bundle signature is INVALID") from exc
-    listed = manifest.get("files", {})
+    listed = manifest.get("files")
+    if not isinstance(listed, dict):
+        raise BundleError("manifest 'files' must be a mapping")
     if set(listed) != set(contents):
         raise BundleError(f"bundle contents differ from manifest: "
                           f"extra={sorted(set(contents) - set(listed))} missing={sorted(set(listed) - set(contents))}")
     for name, digest in listed.items():
+        if not _safe_name(name) or not isinstance(digest, str):
+            raise BundleError(f"invalid manifest entry for {name!r}")
         if _sha256(contents[name]) != digest:
             raise BundleError(f"hash mismatch for {name}")
+    sequence = manifest.get("sequence")
+    if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0:
+        raise BundleError(f"bundle sequence {sequence!r} must be a non-negative integer")
     return manifest, contents
 
 
-def _replace_dir(target: Path, files: Dict[str, bytes]) -> None:
+def _stage_dir(target: Path, files: Dict[str, bytes]) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".bundle-", dir=str(target.parent)))
     try:
         for rel, data in files.items():
+            if not rel or not all(_safe_part(part) for part in rel.split("/")):
+                raise BundleError(f"unsafe bundle member {rel!r}")
             dst = staging / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_bytes(data)
-        old = target.with_name(target.name + ".old")
-        if old.exists():
-            shutil.rmtree(old)
-        if target.exists():
-            os.replace(target, old)
-        os.replace(staging, target)
-        if old.exists():
-            shutil.rmtree(old)
-    finally:
-        if staging.exists():
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return staging
+
+
+def _replace_sections(targets: Dict[str, Path], sections: Dict[str, Dict[str, bytes]]) -> List[str]:
+    """Install every non-empty section transactionally, rolling back on failure."""
+    staged: List[Tuple[str, Path, Path]] = []
+    try:
+        for section, files in sections.items():
+            if files:
+                target = targets[section]
+                staged.append((section, target, _stage_dir(target, files)))
+    except Exception:
+        for _section, _target, staging in staged:
             shutil.rmtree(staging, ignore_errors=True)
+        raise
+    committed: List[Tuple[Path, Path, bool]] = []
+    installed: List[str] = []
+    try:
+        for section, target, staging in staged:
+            old = target.with_name(target.name + ".old")
+            if old.exists():
+                shutil.rmtree(old, ignore_errors=True)
+            had_old = target.exists()
+            if had_old:
+                os.replace(target, old)
+            try:
+                os.replace(staging, target)
+            except Exception:
+                if had_old and old.exists() and not target.exists():
+                    os.replace(old, target)
+                raise
+            committed.append((target, old, had_old))
+            installed.append(section)
+        for _target, old, _had_old in committed:
+            if old.exists():
+                shutil.rmtree(old, ignore_errors=True)
+        return installed
+    except Exception:
+        for target, old, had_old in reversed(committed):
+            try:
+                if target.exists():
+                    shutil.rmtree(target)
+                if had_old and old.exists():
+                    os.replace(old, target)
+            except OSError:
+                pass
+        raise
+    finally:
+        for _section, _target, staging in staged:
+            if staging.exists():
+                shutil.rmtree(staging, ignore_errors=True)
 
 
 def apply_bundle(path: str, trusted: Dict[str, Ed25519PublicKey], last_sequence: int, rules_dir: str,
-                 intel_dir: str, packages_dir: str, validate_rules=None) -> Dict:
+                 intel_dir: str, packages_dir: str, validate_rules=None, validate_intel=None) -> Dict:
     """Verify then atomically install each section into ``<dir>/bundle``."""
     manifest, contents = read_bundle(path, trusted)
-    if int(manifest.get("sequence", 0)) <= last_sequence:
-        raise BundleError(f"bundle sequence {manifest.get('sequence')} is not newer than applied "
+    if manifest["sequence"] <= last_sequence:
+        raise BundleError(f"bundle sequence {manifest['sequence']} is not newer than applied "
                           f"sequence {last_sequence} (replay/rollback refused)")
     sections: Dict[str, Dict[str, bytes]] = {s: {} for s in SECTIONS}
     for name, data in contents.items():
@@ -215,11 +315,9 @@ def apply_bundle(path: str, trusted: Dict[str, Ed25519PublicKey], last_sequence:
         sections[section][rel] = data
     if validate_rules and sections["rules"]:
         validate_rules(sections["rules"])
-    targets = {"rules": rules_dir, "intel": intel_dir, "packages": packages_dir}
-    installed: List[str] = []
-    for section, files in sections.items():
-        if files:
-            _replace_dir(Path(targets[section]) / "bundle", files)
-            installed.append(section)
-    manifest["installed"] = installed
+    if validate_intel and sections["intel"]:
+        validate_intel(sections["intel"])
+    targets = {"rules": Path(rules_dir) / "bundle", "intel": Path(intel_dir) / "bundle",
+               "packages": Path(packages_dir) / "bundle"}
+    manifest["installed"] = _replace_sections(targets, sections)
     return manifest

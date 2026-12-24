@@ -12,7 +12,7 @@ import re
 from urllib.parse import unquote_plus
 from typing import Any, Dict, Optional
 
-from ..schema import Event, iso_ts, new_id, set_field
+from ..schema import Event, iso_ts, new_id, parse_ts, set_field
 from . import linux, syslog, windows
 
 _WEB = re.compile(
@@ -88,7 +88,7 @@ def decode(raw: str, context: Optional[Dict[str, Any]] = None) -> Event:
                   "dataset": ctx.get("dataset") or "generic", "original": line},
     }
     for key in ("agent", "host", "log", "observer"):
-        if key in ctx:
+        if key in ctx and isinstance(ctx[key], dict):
             ev[key] = dict(ctx[key])
     fmt = ctx.get("format", "auto")
 
@@ -108,9 +108,10 @@ def decode(raw: str, context: Optional[Dict[str, Any]] = None) -> Event:
                 set_field(ev, key, val)
             if isinstance(data.get("event"), dict):
                 ev["event"].update({k: v for k, v in data["event"].items() if k != "original"})
-            ev["event"]["module"] = ev["event"].get("module") if ev["event"]["module"] != "generic" else "json"
-            if isinstance(data.get("@timestamp"), str):
-                ev["@timestamp"] = data["@timestamp"]
+            ev["event"]["module"] = ev["event"].get("module") if ev["event"].get("module") not in (None, "", "generic") else "json"
+            raw_ts = data.get("@timestamp")
+            if isinstance(raw_ts, str) and parse_ts(raw_ts):
+                ev["@timestamp"] = raw_ts
             return ev
 
     if fmt in ("auto", "web") and _web(line, ev):

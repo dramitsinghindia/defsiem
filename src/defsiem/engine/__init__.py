@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections import deque
+from collections import Counter, deque
 from typing import Any, Deque, Dict, Iterable, List, Optional, Tuple
 
 from ..intel import IntelStore
@@ -51,6 +51,8 @@ class Engine:
         self._windows: Dict[Tuple[str, str], Deque[Tuple[float, str, str]]] = {}
         self._seqs: Dict[Tuple[str, str], _Seq] = {}
         self._cooldown: Dict[Tuple[str, str], float] = {}
+        self._window_counts: Counter = Counter()
+        self._seq_counts: Counter = Counter()
         self.stats = {"events": 0, "alerts": 0}
         self.set_rules(rules)
 
@@ -62,6 +64,8 @@ class Engine:
             for store in (self._windows, self._seqs, self._cooldown):
                 for key in [k for k in store if k[0] not in ids]:
                     del store[key]
+            self._window_counts = Counter(k[0] for k in self._windows)
+            self._seq_counts = Counter(k[0] for k in self._seqs)
 
     @property
     def rules(self) -> List[Rule]:
@@ -71,11 +75,18 @@ class Engine:
     # ---------------------------------------------------------------- helpers
     @staticmethod
     def _group(event: Event, fields: List[str]) -> str:
-        return "|".join(str(get_field(event, f, "")) for f in fields)
+        # Escape the delimiter so field values cannot collide across boundaries.
+        return "|".join(str(get_field(event, f, "")).replace("\\", "\\\\").replace("|", "\\|")
+                        for f in fields)
 
     def _cooling(self, key: Tuple[str, str], now: float) -> bool:
         until = self._cooldown.get(key)
-        return until is not None and now < until
+        if until is None:
+            return False
+        if now < until:
+            return True
+        self._cooldown.pop(key, None)
+        return False
 
     def _alert(self, rule: Rule, event: Event, ctx: Dict[str, Any], correlation: Optional[dict]) -> Event:
         alert: Event = {
@@ -143,9 +154,10 @@ class Engine:
             return None
         win = self._windows.get(key)
         if win is None:
-            if sum(1 for k in self._windows if k[0] == rule.id) >= self.MAX_KEYS_PER_RULE:
+            if self._window_counts[rule.id] >= self.MAX_KEYS_PER_RULE:
                 return None
             win = self._windows[key] = deque()
+            self._window_counts[rule.id] += 1
         distinct = th.get("distinct")
         win.append((now, eid, str(get_field(event, distinct, "")) if distinct else ""))
         while win and now - win[0][0] > th["within"]:
@@ -157,6 +169,7 @@ class Engine:
         ids = [e for _, e, _ in win]
         first = win[0][0]
         del self._windows[key]
+        self._window_counts[rule.id] -= 1
         if rule.suppress:
             self._cooldown[key] = now + rule.suppress
         corr = {"type": "threshold", "group": group, "count": len(ids), "window_seconds": th["within"],
@@ -176,6 +189,7 @@ class Engine:
         state = self._seqs.get(key)
         if state is not None and now - state.start > seq["within"]:
             del self._seqs[key]
+            self._seq_counts[rule.id] -= 1
             state = None
         if state is not None:
             step = rule.steps[state.step]
@@ -187,6 +201,7 @@ class Engine:
                     state.hits = 0
                     if state.step == len(rule.steps):
                         del self._seqs[key]
+                        self._seq_counts[rule.id] -= 1
                         if rule.suppress:
                             self._cooldown[key] = now + rule.suppress
                         return self._alert(rule, event, ctx, {
@@ -198,7 +213,7 @@ class Engine:
                 state.events.append(eid)
             return None
         if rule.steps[0].matcher(event, ctx):
-            if sum(1 for k in self._seqs if k[0] == rule.id) >= self.MAX_KEYS_PER_RULE:
+            if self._seq_counts[rule.id] >= self.MAX_KEYS_PER_RULE:
                 return None
             state = _Seq(now)
             state.hits = 1
@@ -206,6 +221,7 @@ class Engine:
             if state.hits >= rule.steps[0].count:
                 state.step, state.hits = 1, 0
             self._seqs[key] = state
+            self._seq_counts[rule.id] += 1
         return None
 
     def expire(self, now: Optional[float] = None) -> None:
@@ -218,9 +234,15 @@ class Engine:
                 win = self._windows[key]
                 if not r or not r.threshold or not win or now - win[-1][0] > r.threshold["within"]:
                     del self._windows[key]
+                    self._window_counts[key[0]] -= 1
+                    if self._window_counts[key[0]] <= 0:
+                        del self._window_counts[key[0]]
             for key in list(self._seqs):
                 r = by_id.get(key[0])
                 if not r or not r.sequence or now - self._seqs[key].start > r.sequence["within"]:
                     del self._seqs[key]
+                    self._seq_counts[key[0]] -= 1
+                    if self._seq_counts[key[0]] <= 0:
+                        del self._seq_counts[key[0]]
             for key in [k for k, until in self._cooldown.items() if until < now]:
                 del self._cooldown[key]
