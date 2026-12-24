@@ -4,7 +4,7 @@
 # (prepared by lib/qa_tests.sh from output/rpms/manager).
 # Runtime logic (entrypoint) is shipped via ConfigMap, not baked in.
 # =============================================================================
-FROM docker.io/rockylinux/rockylinux:9
+FROM docker.io/rockylinux/rockylinux:10
 
 LABEL org.opencontainers.image.title="defsiem-manager" \
       org.opencontainers.image.description="DefSIEM Manager (QA, built from Tier-0 RPMs)" \
