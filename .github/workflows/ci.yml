@@ -189,7 +189,10 @@ jobs:
         with:
           fetch-depth: 0
       - name: gitleaks (fails on any committed secret)
-        run: docker run --rm -v "${PWD}:/repo" ghcr.io/gitleaks/gitleaks:v8.30.1 git --redact --verbose /repo
+        # Full history of the commit under test (not --all: other branches are scanned by their own runs)
+        run: >-
+          docker run --rm -v "${PWD}:/repo" ghcr.io/gitleaks/gitleaks:v8.30.1
+          git --redact --verbose --log-opts="--full-history HEAD" /repo
       - name: Trivy IaC misconfiguration scan
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
