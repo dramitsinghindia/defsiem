@@ -51,7 +51,7 @@ DUMMY_PASSWORD_HASH = hash_password("defsiem-dummy-password")
 
 
 def role_allows(role: str, required: str) -> bool:
-    return _RANK.get(role, -1) >= _RANK[required]
+    return _RANK.get(role, -1) >= _RANK.get(required, 999)
 
 
 def load_or_create_secret(path: str) -> bytes:
