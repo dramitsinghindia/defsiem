@@ -6,6 +6,23 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+- Login and agent-enrollment throttling is stored in SQLite, so lockouts survive restarts and are
+  shared between processes; logins for unknown accounts do the same password-hashing work as real
+  ones (no username enumeration by timing).
+- Air-gap bundles: total-size, archive-size and manifest-size limits, strict manifest validation,
+  Windows-unsafe file names rejected, and multi-section installs roll back as a unit on failure.
+- Detection rules: nesting-depth limit and stricter validation of rule input.
+- API: length limits on request fields; cases cannot reference non-existent alerts; alert search
+  escapes SQL `LIKE` wildcards; Prometheus labels are escaped.
+
+### Changed
+- Air-gap bundles are reproducible: `SOURCE_DATE_EPOCH` sets the manifest timestamp, and gzip
+  metadata is fixed.
+
+### Fixed
+- Malformed BSD syslog timestamps no longer drop the record; 29 February rolls back safely.
+
 ## [1.1.0] - 2026-12-24
 
 ### Added
