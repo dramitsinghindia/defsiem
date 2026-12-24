@@ -69,7 +69,6 @@ class DefSIEMServer:
         self._stop: Optional[asyncio.Event] = None
         self._servers: List[Any] = []
         self._connections: Dict[str, asyncio.StreamWriter] = {}
-        self._enroll_failures: Dict[str, List[float]] = {}
         self._bootstrap()
 
     # ------------------------------------------------------------- bootstrap
@@ -301,24 +300,17 @@ class DefSIEMServer:
     ENROLL_MAX_FAILURES = 10
     ENROLL_FAILURE_WINDOW = 900.0
 
+    @staticmethod
+    def _enroll_key(peer: str) -> str:
+        return f"enroll\0{peer}"
+
     def _enroll_blocked(self, peer: str) -> bool:
-        now = time.monotonic()
-        recent = [t for t in self._enroll_failures.get(peer, []) if now - t < self.ENROLL_FAILURE_WINDOW]
-        if recent:
-            self._enroll_failures[peer] = recent
-        else:
-            self._enroll_failures.pop(peer, None)
-        return len(recent) >= self.ENROLL_MAX_FAILURES
+        return self.store.throttle_blocked(self._enroll_key(peer), self.ENROLL_MAX_FAILURES,
+                                          self.ENROLL_FAILURE_WINDOW)
 
     def _enroll_failed(self, peer: str) -> None:
-        now = time.monotonic()
-        recent = [t for t in self._enroll_failures.get(peer, []) if now - t < self.ENROLL_FAILURE_WINDOW]
-        recent.append(now)
-        self._enroll_failures[peer] = recent[-self.ENROLL_MAX_FAILURES:]
-        if len(self._enroll_failures) > 4096:
-            for key in list(self._enroll_failures)[:1024]:
-                if key != peer:
-                    self._enroll_failures.pop(key, None)
+        self.store.throttle_failure(self._enroll_key(peer), self.ENROLL_MAX_FAILURES,
+                                    self.ENROLL_FAILURE_WINDOW)
 
     async def handle_enroll(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer = (writer.get_extra_info("peername") or ("?", 0))[0]
@@ -352,7 +344,7 @@ class DefSIEMServer:
                 self.store.audit(peer, "agent.enroll_denied", name)
                 await self._send(writer, {"type": "error", "error": "invalid or expired enrollment token"})
                 return
-            self._enroll_failures.pop(peer, None)
+            self.store.throttle_reset(self._enroll_key(peer))
             agent_id = "agt-" + new_id()[:16]
             cert = pki.sign_agent_csr(self.ca_key, self.ca_cert, csr_pem.encode(), agent_id)
             self.store.register_agent(agent_id, name, pki.fingerprint(cert), peer)

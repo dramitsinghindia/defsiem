@@ -9,8 +9,6 @@ from __future__ import annotations
 import datetime as _dt
 import os
 import tempfile
-import threading
-import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -150,45 +148,24 @@ def create_app(server) -> FastAPI:  # server: DefSIEMServer
         return "\n".join(lines) + "\n"
 
     # -------------------------------------------------------------- auth
-    login_failures: Dict[str, List[float]] = {}
-    login_lock = threading.Lock()
-
-    def _login_blocked(key: str) -> bool:
-        now = time.monotonic()
-        with login_lock:
-            recent = [t for t in login_failures.get(key, []) if now - t < LOGIN_FAILURE_WINDOW]
-            if recent:
-                login_failures[key] = recent
-            else:
-                login_failures.pop(key, None)
-            return len(recent) >= LOGIN_MAX_FAILURES
-
-    def _login_failed(key: str) -> None:
-        now = time.monotonic()
-        with login_lock:
-            recent = [t for t in login_failures.get(key, []) if now - t < LOGIN_FAILURE_WINDOW]
-            recent.append(now)
-            login_failures[key] = recent[-LOGIN_MAX_FAILURES:]
-            if len(login_failures) > 4096:
-                for old in list(login_failures)[:1024]:
-                    if old != key:
-                        login_failures.pop(old, None)
+    def _login_key(request: Request, username: str) -> str:
+        ip = request.client.host if request.client else "?"
+        return f"login\0{ip}\0{username.lower()}"
 
     @app.post("/api/v1/auth/login")
     def login(body: Login, request: Request):
         row = store.get_user(body.username)
         ip = request.client.host if request.client else "?"
-        key = f"{ip}\0{body.username.lower()}"
-        if _login_blocked(key):
+        key = _login_key(request, body.username)
+        if store.throttle_blocked(key, LOGIN_MAX_FAILURES, LOGIN_FAILURE_WINDOW):
             raise HTTPException(429, "too many failed login attempts; try again later",
                                 headers={"Retry-After": str(int(LOGIN_FAILURE_WINDOW))})
         valid = verify_password(body.password, row["password_hash"] if row else DUMMY_PASSWORD_HASH)
         if not row or row["disabled"] or not valid:
-            _login_failed(key)
+            store.throttle_failure(key, LOGIN_MAX_FAILURES, LOGIN_FAILURE_WINDOW)
             store.audit(body.username[:64], "auth.login_failed", ip)
             raise HTTPException(401, "invalid credentials")
-        with login_lock:
-            login_failures.pop(key, None)
+        store.throttle_reset(key)
         store.touch_login(row["username"])
         store.audit(row["username"], "auth.login", ip)
         return {"token": server.tokens.issue(row["username"], row["role"]), "role": row["role"],

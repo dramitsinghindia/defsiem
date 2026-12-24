@@ -150,6 +150,25 @@ def test_bundle_archive_bytes_are_reproducible(tmp_path, monkeypatch):
             assert (m.mtime, m.uid, m.gid) == (0, 0, 0)
 
 
+def test_bundle_source_date_epoch_sets_created_and_rejects_bad_values(
+        tmp_path, monkeypatch):
+    key = str(tmp_path / "k.pem")
+    keygen(key, str(tmp_path / "k.pub"))
+    rules = tmp_path / "rules"
+    rules.mkdir()
+    (rules / "r.yml").write_text("id: REP-0002\nname: r\nmatch: {field: a, equals: 1}\n")
+    monkeypatch.setenv("SOURCE_DATE_EPOCH", "1700000000")
+    out = str(tmp_path / "b.tgz")
+    manifest = create_bundle(out, key, 1, str(rules))
+    assert manifest["created"] == "2023-11-14T22:13:20Z"
+    stored, _ = read_bundle(out, load_public_keys([str(tmp_path / "k.pub")]))
+    assert stored["created"] == manifest["created"]
+    for bad in ("", "not-a-number", "-1", "1.5"):
+        monkeypatch.setenv("SOURCE_DATE_EPOCH", bad)
+        with pytest.raises(BundleError, match="SOURCE_DATE_EPOCH"):
+            create_bundle(out, key, 1, str(rules))
+
+
 def test_apply_bundle_rolls_back_all_sections_on_install_failure(
         signing_keys, bundle_source, tmp_path, monkeypatch):
     intel_src = bundle_source / "intel"
@@ -353,7 +372,9 @@ def test_enroll_invalid_csr_does_not_consume_token(server_cfg):
     assert "invalid csr" in writer.data.decode()
     assert srv.store.consume_enrollment_token(token)
     # Failure window expires instead of blocking a NAT peer forever.
-    srv._enroll_failures["peer"] = [time.monotonic() - 3600] * 10
+    key = srv._enroll_key("peer")
+    for _ in range(10):
+        srv.store.throttle_failure(key, 10, 900.0, now=time.time() - 3600)
     assert not srv._enroll_blocked("peer")
 
 
@@ -484,6 +505,39 @@ def test_store_search_escapes_like_wildcards(tmp_path):
     assert {r["id"] for r in store.list_alerts(q="a_b")[1]} == {"a3"}
 
 
+def test_store_throttle_persists_caps_and_expires(tmp_path):
+    path = str(tmp_path / "s.db")
+    store = Store(path)
+    now = 1_700_000_000.0
+    for i in range(10):
+        store.throttle_failure("login\0ip\0admin", 3, 60.0, now=now + i)
+    assert store.throttle_blocked("login\0ip\0admin", 3, 60.0, now=now + 10)
+    assert not store.throttle_blocked("login\0ip\0other", 3, 60.0, now=now + 10)
+    # At most `limit` rows are retained per bucket.
+    rows = store._rows("SELECT COUNT(*) AS n FROM auth_throttle WHERE bucket = ?",
+                       ("login\0ip\0admin",))
+    assert rows[0]["n"] == 3
+    store.close()
+
+    reopened = Store(path)
+    second = Store(path)  # separate connection/process sharing the same SQLite DB
+    try:
+        assert reopened.throttle_blocked("login\0ip\0admin", 3, 60.0, now=now + 58)
+        assert second.throttle_blocked("login\0ip\0admin", 3, 60.0, now=now + 58)
+        # Every retained failure has expired after the rolling window.
+        assert not reopened.throttle_blocked("login\0ip\0admin", 3, 60.0, now=now + 70)
+        reopened.throttle_failure("login\0ip\0admin", 3, 60.0, now=now + 130)
+        assert not reopened.throttle_blocked("login\0ip\0admin", 3, 60.0, now=now + 130)
+        reopened.throttle_failure("login\0ip\0admin", 3, 60.0, now=now + 131)
+        reopened.throttle_failure("login\0ip\0admin", 3, 60.0, now=now + 132)
+        assert second.throttle_blocked("login\0ip\0admin", 3, 60.0, now=now + 132)
+        reopened.throttle_reset("login\0ip\0admin")
+        assert not second.throttle_blocked("login\0ip\0admin", 3, 60.0, now=now + 132)
+    finally:
+        second.close()
+        reopened.close()
+
+
 def test_store_enrollment_token_expiry_and_disabled_user(tmp_path):
     store = Store(str(tmp_path / "s.db"))
     expired = store.create_enrollment_token("test", ttl_hours=-1)
@@ -528,6 +582,63 @@ def test_login_is_throttled_after_repeated_failures(api_env, monkeypatch):
     # Another account is not locked out by failures against 'admin'.
     r = c.post("/api/v1/auth/login", json={"username": "nobody", "password": "wrong-password"})
     assert r.status_code == 401
+
+
+def test_login_throttle_survives_server_restart(server_cfg, monkeypatch):
+    monkeypatch.setenv("DEFSIEM_ADMIN_PASSWORD", "Adm1n-Passw0rd!")
+    monkeypatch.setattr(api_module, "LOGIN_MAX_FAILURES", 3)
+    monkeypatch.setattr(api_module, "LOGIN_FAILURE_WINDOW", 60.0)
+    cfg = server_cfg(outputs={"file": {"enabled": False}, "opensearch": {"enabled": False}})
+    srv = DefSIEMServer(cfg)
+    try:
+        client = TestClient(create_app(srv))
+        for _ in range(3):
+            assert client.post("/api/v1/auth/login",
+                               json={"username": "admin", "password": "wrong-password"}).status_code == 401
+    finally:
+        srv.store.close()
+    srv = DefSIEMServer(cfg)
+    try:
+        client = TestClient(create_app(srv))
+        r = client.post("/api/v1/auth/login",
+                        json={"username": "admin", "password": "Adm1n-Passw0rd!"})
+        assert r.status_code == 429
+    finally:
+        srv.store.close()
+
+
+def test_enrollment_throttle_persists_across_server_restart(server_cfg, monkeypatch):
+    from defsiem import pki
+    cfg = server_cfg(outputs={"file": {"enabled": False}, "opensearch": {"enabled": False}})
+    monkeypatch.setattr(DefSIEMServer, "ENROLL_MAX_FAILURES", 2)
+    monkeypatch.setattr(DefSIEMServer, "ENROLL_FAILURE_WINDOW", 60.0)
+    csr = pki.build_csr(pki.new_key(), "host").decode()
+
+    def attempt(srv):
+        async def run():
+            reader = asyncio.StreamReader()
+            msg = {"type": "enroll", "name": "host", "token": "bad-token", "csr": csr}
+            reader.feed_data(json.dumps(msg).encode() + b"\n")
+            reader.feed_eof()
+            writer = FakeWriter()
+            await srv.handle_enroll(reader, writer)
+            return writer.data.decode()
+        return asyncio.run(run())
+
+    srv = DefSIEMServer(cfg)
+    try:
+        for _ in range(2):
+            assert "invalid or expired enrollment token" in attempt(srv)
+        assert srv._enroll_blocked("127.0.0.1")
+    finally:
+        srv.store.close()
+
+    srv = DefSIEMServer(cfg)
+    try:
+        assert srv._enroll_blocked("127.0.0.1")
+        assert "too many failed attempts" in attempt(srv)
+    finally:
+        srv.store.close()
 
 
 def test_bootstrap_enrollment_token_survives_restart_and_revokes(

@@ -13,6 +13,7 @@ import os
 import secrets
 import sqlite3
 import threading
+import time
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .schema import iso_ts, new_id, utcnow
@@ -59,6 +60,11 @@ CREATE TABLE IF NOT EXISTS audit (
     target TEXT, detail TEXT
 );
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS auth_throttle (
+    bucket TEXT NOT NULL, ts REAL NOT NULL, expires REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_auth_throttle_bucket ON auth_throttle(bucket);
+CREATE INDEX IF NOT EXISTS ix_auth_throttle_expires ON auth_throttle(expires);
 """
 
 
@@ -106,6 +112,69 @@ class Store:
 
     def audit_log(self, limit: int = 200, offset: int = 0) -> List[Dict[str, Any]]:
         return self._rows("SELECT * FROM audit ORDER BY id DESC LIMIT ? OFFSET ?", (limit, offset))
+
+    # -------------------------------------------------------------- throttling
+    def _throttle_cleanup(self, now: float) -> None:
+        self._db.execute("DELETE FROM auth_throttle WHERE expires <= ?", (now,))
+
+    def throttle_blocked(self, bucket: str, limit: int, window: float,
+                         now: Optional[float] = None) -> bool:
+        """True when ``bucket`` has reached ``limit`` failures in ``window`` seconds.
+
+        Failure history is stored in SQLite (wall-clock timestamps) so lockouts
+        survive server restarts and are shared by processes using the same DB.
+        """
+        if limit <= 0 or window <= 0:
+            return False
+        now = time.time() if now is None else float(now)
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                self._throttle_cleanup(now)
+                row = self._db.execute(
+                    "SELECT COUNT(*) AS n FROM auth_throttle WHERE bucket = ? AND expires > ?",
+                    (bucket, now)).fetchone()
+                self._db.execute("COMMIT")
+            except Exception:
+                try:
+                    self._db.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+        return int(row["n"]) >= limit
+
+    def throttle_failure(self, bucket: str, limit: int, window: float,
+                         now: Optional[float] = None) -> None:
+        """Record one failure for ``bucket``, retaining at most ``limit`` entries."""
+        if limit <= 0 or window <= 0:
+            return
+        now = time.time() if now is None else float(now)
+        expires = now + window
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                self._throttle_cleanup(now)
+                row = self._db.execute(
+                    "SELECT COUNT(*) AS n FROM auth_throttle WHERE bucket = ? AND expires > ?",
+                    (bucket, now)).fetchone()
+                if int(row["n"]) < limit:
+                    self._db.execute(
+                        "INSERT INTO auth_throttle(bucket, ts, expires) VALUES (?,?,?)",
+                        (bucket, now, expires))
+                    self._db.execute(
+                        "DELETE FROM auth_throttle WHERE bucket = ? AND rowid NOT IN "
+                        "(SELECT rowid FROM auth_throttle WHERE bucket = ? ORDER BY ts DESC, rowid DESC LIMIT ?)",
+                        (bucket, bucket, limit))
+                self._db.execute("COMMIT")
+            except Exception:
+                try:
+                    self._db.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+
+    def throttle_reset(self, bucket: str) -> None:
+        self._exec("DELETE FROM auth_throttle WHERE bucket = ?", (bucket,))
 
     # ----------------------------------------------------------------- alerts
     def insert_alert(self, alert: Dict[str, Any]) -> None:

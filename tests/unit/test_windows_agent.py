@@ -124,8 +124,14 @@ def test_real_event_log_roundtrip(tmp_path):
     col = WindowsEventLog(spool, [{"name": "Application"}], start="end")
     col.poll()                                # establish bookmark
     marker = "defsiem-" + uuid.uuid4().hex[:12]
-    subprocess.run(["eventcreate", "/T", "INFORMATION", "/ID", "999", "/L", "APPLICATION", "/SO", "DefSIEMTest",
-                    "/D", marker], check=True, capture_output=True)
+    proc = subprocess.run(["eventcreate", "/T", "INFORMATION", "/ID", "999", "/L", "APPLICATION",
+                           "/SO", "DefSIEMTest", "/D", marker],
+                          capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if proc.returncode != 0:
+        detail = (proc.stdout + proc.stderr).strip()
+        if "access is denied" in detail.lower():
+            pytest.skip(f"eventcreate requires an elevated session: {detail}")
+        pytest.fail(f"eventcreate failed ({proc.returncode}): {detail}")
     found = None
     for _ in range(20):
         col.poll()

@@ -24,8 +24,9 @@ import shutil
 import tarfile
 import tempfile
 import time
+import zlib
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple, Any
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
@@ -102,6 +103,26 @@ def _collect(section: str, src: Optional[str]) -> Dict[str, bytes]:
     return files
 
 
+def _bundle_created() -> str:
+    """Manifest timestamp, honouring SOURCE_DATE_EPOCH for reproducible bundles."""
+    raw = os.environ.get("SOURCE_DATE_EPOCH")
+    if raw is not None:
+        text = raw.strip()
+        if not text or not (text.isdigit() or (text[0] in "+-" and text[1:].isdigit())):
+            raise BundleError("SOURCE_DATE_EPOCH must be a non-negative integer")
+        try:
+            epoch = int(text)
+        except ValueError as exc:
+            raise BundleError("SOURCE_DATE_EPOCH must be a non-negative integer") from exc
+        if epoch < 0:
+            raise BundleError("SOURCE_DATE_EPOCH must be a non-negative integer")
+        try:
+            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
+        except (OverflowError, OSError, ValueError) as exc:
+            raise BundleError(f"invalid SOURCE_DATE_EPOCH {raw!r}") from exc
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
 def create_bundle(output: str, private_key: str, sequence: int, rules_dir: Optional[str] = None,
                   intel_dir: Optional[str] = None, packages_dir: Optional[str] = None,
                   description: str = "") -> Dict:
@@ -122,7 +143,7 @@ def create_bundle(output: str, private_key: str, sequence: int, rules_dir: Optio
     manifest = {
         "format": FORMAT,
         "sequence": sequence,
-        "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "created": _bundle_created(),
         "description": description,
         "signer": key_id(key.public_key()),
         "sections": sorted({p.split("/", 1)[0] for p in files}),
@@ -196,7 +217,7 @@ def read_bundle(path: str, trusted: Dict[str, Ed25519PublicKey]) -> tuple:
                 contents[m.name] = data
     except BundleError:
         raise
-    except (tarfile.TarError, OSError, EOFError, ValueError) as exc:
+    except (tarfile.TarError, OSError, EOFError, ValueError, zlib.error) as exc:
         raise BundleError(f"not a readable bundle: {exc}") from exc
     try:
         manifest_bytes, sig = contents.pop("manifest.json"), contents.pop("manifest.sig")
@@ -206,8 +227,17 @@ def read_bundle(path: str, trusted: Dict[str, Ed25519PublicKey]) -> tuple:
         raise BundleError("manifest.json exceeds size limit")
     try:
         manifest = json.loads(manifest_bytes)
-    except (ValueError, UnicodeDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise BundleError(f"manifest.json is not valid JSON: {exc}") from exc
+    try:
+        _verify_manifest(manifest, manifest_bytes, sig, contents, trusted)
+    except RecursionError as exc:
+        raise BundleError("manifest.json is too deeply nested") from exc
+    return manifest, contents
+
+
+def _verify_manifest(manifest: Any, manifest_bytes: bytes, sig: bytes,
+                     contents: Dict[str, bytes], trusted: Dict[str, Ed25519PublicKey]) -> None:
     if not isinstance(manifest, dict):
         raise BundleError("manifest.json must be a JSON object")
     if manifest.get("format") != FORMAT:
@@ -233,7 +263,6 @@ def read_bundle(path: str, trusted: Dict[str, Ed25519PublicKey]) -> tuple:
     sequence = manifest.get("sequence")
     if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0:
         raise BundleError(f"bundle sequence {sequence!r} must be a non-negative integer")
-    return manifest, contents
 
 
 def _stage_dir(target: Path, files: Dict[str, bytes]) -> Path:

@@ -45,6 +45,7 @@ LEAF_OPS = {"equals", "not_equals", "in", "contains", "startswith", "endswith", 
             "gt", "gte", "lt", "lte", "exists", "ioc"}
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{2,63}$")
 _DUR_RE = re.compile(r"^(\d+)(s|m|h|d)$")
+_MAX_CONDITION_DEPTH = 64
 
 
 class RuleError(ValueError):
@@ -55,17 +56,29 @@ def parse_duration(value: Any) -> float:
     if isinstance(value, bool):
         raise RuleError(f"invalid duration {value!r} (use e.g. 30s, 5m, 1h, 1d)")
     if isinstance(value, (int, float)):
-        if not math.isfinite(value) or value < 0:
+        try:
+            seconds = float(value)
+        except OverflowError as exc:
+            raise RuleError(f"invalid duration {value!r} (use e.g. 30s, 5m, 1h, 1d)") from exc
+        if not math.isfinite(seconds) or seconds < 0:
             raise RuleError(f"invalid duration {value!r} (use e.g. 30s, 5m, 1h, 1d)")
-        return float(value)
+        return seconds
     m = _DUR_RE.match(str(value).strip())
     if not m:
         raise RuleError(f"invalid duration {value!r} (use e.g. 30s, 5m, 1h, 1d)")
-    return int(m.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+    try:
+        count = int(m.group(1))
+    except ValueError as exc:
+        raise RuleError(f"invalid duration {value!r} (use e.g. 30s, 5m, 1h, 1d)") from exc
+    return count * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
 
 
 def _as_list(value: Any) -> List[Any]:
     return value if isinstance(value, list) else [value]
+
+
+def _keys(values: Iterable[Any]) -> List[str]:
+    return sorted(str(k) for k in values)
 
 
 def _values(event: Event, path: str) -> List[Any]:
@@ -78,11 +91,13 @@ def _values(event: Event, path: str) -> List[Any]:
 def _num(v: Any) -> Optional[float]:
     try:
         return float(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
-def compile_condition(node: Any, intel: IntelStore, where: str = "match") -> Matcher:
+def compile_condition(node: Any, intel: IntelStore, where: str = "match", depth: int = 0) -> Matcher:
+    if depth > _MAX_CONDITION_DEPTH:
+        raise RuleError(f"{where}: condition nested too deeply (max {_MAX_CONDITION_DEPTH})")
     if not isinstance(node, dict) or not node:
         raise RuleError(f"{where}: condition must be a non-empty mapping")
     if "all" in node or "any" in node:
@@ -91,8 +106,9 @@ def compile_condition(node: Any, intel: IntelStore, where: str = "match") -> Mat
         key = "all" if "all" in node else "any"
         extra = set(node) - {key}
         if extra:
-            raise RuleError(f"{where}.{key}: unexpected keys {sorted(extra)}")
-        subs = [compile_condition(n, intel, f"{where}.{key}[{i}]") for i, n in enumerate(_as_list(node[key]))]
+            raise RuleError(f"{where}.{key}: unexpected keys {_keys(extra)}")
+        subs = [compile_condition(n, intel, f"{where}.{key}[{i}]", depth + 1)
+                for i, n in enumerate(_as_list(node[key]))]
         if not subs:
             raise RuleError(f"{where}.{key}: empty list")
         if key == "all":
@@ -101,8 +117,8 @@ def compile_condition(node: Any, intel: IntelStore, where: str = "match") -> Mat
     if "not" in node:
         extra = set(node) - {"not"}
         if extra:
-            raise RuleError(f"{where}.not: unexpected keys {sorted(extra)}")
-        sub = compile_condition(node["not"], intel, f"{where}.not")
+            raise RuleError(f"{where}.not: unexpected keys {_keys(extra)}")
+        sub = compile_condition(node["not"], intel, f"{where}.not", depth + 1)
         return lambda ev, ctx: not sub(ev, ctx)
 
     path = node.get("field")
@@ -110,7 +126,7 @@ def compile_condition(node: Any, intel: IntelStore, where: str = "match") -> Mat
     unknown = set(node) - LEAF_OPS - {"field", "nocase"}
     if not isinstance(path, str) or not path or len(ops) != 1 or unknown:
         raise RuleError(f"{where}: leaf needs 'field' and exactly one operator of {sorted(LEAF_OPS)}"
-                        + (f" (unknown keys: {sorted(unknown)})" if unknown else ""))
+                        + (f" (unknown keys: {_keys(unknown)})" if unknown else ""))
     op, arg = ops[0], node[ops[0]]
     if "nocase" in node and not isinstance(node["nocase"], bool):
         raise RuleError(f"{where}: 'nocase' must be true or false")
@@ -149,7 +165,7 @@ def compile_condition(node: Any, intel: IntelStore, where: str = "match") -> Mat
     if op == "regex":
         try:
             rxs = [re.compile(str(a), re.I if nocase else 0) for a in _as_list(arg)]
-        except re.error as exc:
+        except (re.error, OverflowError, RecursionError) as exc:
             raise RuleError(f"{where}: bad regex: {exc}") from exc
         return lambda ev, ctx: any(rx.search(str(v)) for v in _values(ev, path) for rx in rxs)
     if op == "cidr":
@@ -169,7 +185,7 @@ def compile_condition(node: Any, intel: IntelStore, where: str = "match") -> Mat
         return _cidr
     if op in ("gt", "gte", "lt", "lte"):
         bound = _num(arg)
-        if bound is None:
+        if bound is None or not math.isfinite(bound):
             raise RuleError(f"{where}: {op} needs a number")
         cmp = {"gt": float.__gt__, "gte": float.__ge__, "lt": float.__lt__, "lte": float.__le__}[op]
         return lambda ev, ctx: any((n := _num(v)) is not None and cmp(n, bound) for v in _values(ev, path))
@@ -234,7 +250,10 @@ def _require_int(value: Any, where: str, minimum: int = 0) -> int:
         text = value.strip()
         if not re.fullmatch(r"[+-]?[0-9]+", text):
             raise RuleError(f"{where} must be an integer")
-        parsed = int(text)
+        try:
+            parsed = int(text)
+        except ValueError as exc:
+            raise RuleError(f"{where} must be an integer") from exc
     else:
         parsed = value
     if parsed < minimum:
@@ -243,6 +262,13 @@ def _require_int(value: Any, where: str, minimum: int = 0) -> int:
 
 
 def compile_rule(doc: Dict[str, Any], intel: IntelStore, source: str = "") -> Rule:
+    try:
+        return _compile_rule(doc, intel, source)
+    except RecursionError as exc:
+        raise RuleError(f"{source}: rule is nested too deeply") from exc
+
+
+def _compile_rule(doc: Dict[str, Any], intel: IntelStore, source: str = "") -> Rule:
     if not isinstance(doc, dict):
         raise RuleError(f"{source}: rule must be a mapping")
     rid = str(doc.get("id", ""))
@@ -253,7 +279,7 @@ def compile_rule(doc: Dict[str, Any], intel: IntelStore, source: str = "") -> Ru
              "sequence", "suppress", "suppress_by", "enabled", "references", "author", "falsepositives"}
     unknown = set(doc) - known
     if unknown:
-        raise RuleError(f"{where}: unknown keys {sorted(unknown)}")
+        raise RuleError(f"{where}: unknown keys {_keys(unknown)}")
     level = _require_int(doc.get("level", 5), f"{where}: level", 0)
     if not 0 <= level <= 15:
         raise RuleError(f"{where}: level must be 0-15")
@@ -264,7 +290,7 @@ def compile_rule(doc: Dict[str, Any], intel: IntelStore, source: str = "") -> Ru
         raise RuleError(f"{where}: mitre must be a mapping with tactics/techniques")
     extra = set(mitre) - {"tactics", "techniques"}
     if extra:
-        raise RuleError(f"{where}: unknown mitre keys {sorted(extra)}")
+        raise RuleError(f"{where}: unknown mitre keys {_keys(extra)}")
     rule = Rule(id=rid, name=str(doc.get("name") or rid), level=level,
                 description=str(doc.get("description", "")), summary=str(doc.get("summary", "")),
                 groups=[str(g) for g in _as_list(doc.get("groups") or [])],
@@ -279,7 +305,7 @@ def compile_rule(doc: Dict[str, Any], intel: IntelStore, source: str = "") -> Ru
             raise RuleError(f"{where}: sequence must be a mapping")
         extra = set(seq) - {"within", "by", "steps"}
         if extra:
-            raise RuleError(f"{where}: unknown sequence keys {sorted(extra)}")
+            raise RuleError(f"{where}: unknown sequence keys {_keys(extra)}")
         steps = seq.get("steps") or []
         if not isinstance(steps, list) or len(steps) < 2:
             raise RuleError(f"{where}: sequence needs at least 2 steps")
@@ -290,7 +316,7 @@ def compile_rule(doc: Dict[str, Any], intel: IntelStore, source: str = "") -> Ru
                 raise RuleError(f"{where}: sequence.steps[{i}] needs 'match'")
             extra = set(st) - {"match", "count"}
             if extra:
-                raise RuleError(f"{where}: sequence.steps[{i}] has unknown keys {sorted(extra)}")
+                raise RuleError(f"{where}: sequence.steps[{i}] has unknown keys {_keys(extra)}")
             rule.steps.append(Step(compile_condition(st["match"], intel, f"{where}.steps[{i}]"),
                                    _require_int(st.get("count", 1), f"{where}.steps[{i}].count", 1)))
     else:
@@ -303,7 +329,7 @@ def compile_rule(doc: Dict[str, Any], intel: IntelStore, source: str = "") -> Ru
             raise RuleError(f"{where}: threshold must be a mapping")
         extra = set(th) - {"count", "within", "group_by", "distinct", "suppress"}
         if extra:
-            raise RuleError(f"{where}: unknown threshold keys {sorted(extra)}")
+            raise RuleError(f"{where}: unknown threshold keys {_keys(extra)}")
         count = _require_int(th.get("count", 0), f"{where}: threshold.count", 2)
         rule.threshold = {"count": count, "within": parse_duration(th.get("within", "1m")),
                           "group_by": [str(g) for g in _as_list(th.get("group_by") or [])],
@@ -325,6 +351,8 @@ def load_documents(path: str) -> Iterable[Dict[str, Any]]:
         raise RuleError(f"{path}: invalid YAML: {exc}") from exc
     except UnicodeDecodeError as exc:
         raise RuleError(f"{path}: not valid UTF-8: {exc}") from exc
+    except RecursionError as exc:
+        raise RuleError(f"{path}: rule YAML is nested too deeply") from exc
 
 
 def load_rules(paths: Iterable[str], intel: IntelStore) -> List[Rule]:
