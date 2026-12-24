@@ -132,3 +132,33 @@ def test_spool_survives_server_outage(server_cfg, tmp_path):
         await srv2.stop()
 
     asyncio.run(scenario())
+
+
+def test_admin_cli_does_not_reset_live_connection_state(server_cfg, tmp_path):
+    """Regression: constructing a server object for CLI admin work must not mark live agents offline."""
+    async def scenario():
+        srv = DefSIEMServer(server_cfg())
+        await srv.start()
+        token = srv.store.create_enrollment_token("test")
+        acfg = load_agent_config(None, {
+            "name": "ws01", "server": f"127.0.0.1:{srv.bound_port(0)}", "enrollment": f"127.0.0.1:{srv.bound_port(1)}",
+            "server_name": "localhost", "state_dir": str(tmp_path / "agent"), "ca_cert": srv.cfg["tls"]["ca_cert"],
+            "collect": {"inventory": {"enabled": False}}, "batch": {"max_events": 50, "flush_seconds": 0.2}})
+        agent_id = await enroll(acfg, token)
+        agent = Agent(acfg)
+        task = asyncio.create_task(agent.run(install_signals=False))
+        assert await _wait(lambda: srv.store.get_agent(agent_id)["connected"] == 1)
+
+        DefSIEMServer(srv.cfg)                           # what `defsiem server agents` does
+        assert srv.store.get_agent(agent_id)["connected"] == 1
+
+        # out-of-band revocation (CLI) is enforced on the live session at the next batch
+        srv.store.set_agent_status(agent_id, "revoked")
+        agent.spool.push([{"raw": "Dec 24 05:00:00 h app: ping"}])
+        agent._wake.set()
+        assert await _wait(lambda: not agent.connected, timeout=10), "revoked agent kept its session"
+        agent.stop()
+        await asyncio.wait_for(task, timeout=15)
+        await srv.stop()
+
+    asyncio.run(scenario())

@@ -57,7 +57,6 @@ class DefSIEMServer:
         self.ca_cert = pki.load_cert(tls["ca_cert"])
         self.ca_key = pki.load_key(tls["ca_key"])
         self.store = Store(str(self.data_dir / "defsiem.db"))
-        self.store.reset_connections()
         self.intel = IntelStore()
         self.intel.load_dir(cfg["intel_dir"])
         self.engine = Engine(self._load_rules(), self.intel, site=cfg["site"])
@@ -232,6 +231,12 @@ class DefSIEMServer:
                     await self._send(writer, {"type": "pong", "server_time": iso_ts()})
                 elif mtype == "batch":
                     seq = msg.get("seq")
+                    current = self.store.get_agent(aid)
+                    if not current or current["status"] != "active":
+                        # revoked out-of-band (e.g. CLI against the running server)
+                        log.warning("agent %s revoked; closing its session", aid)
+                        await self._send(writer, {"type": "error", "error": "unauthorized"})
+                        break
                     records = msg.get("records") or []
                     if not isinstance(records, list) or len(records) > MAX_BATCH:
                         await self._send(writer, {"type": "error", "seq": seq, "error": "invalid batch"})
@@ -393,6 +398,7 @@ class DefSIEMServer:
 
     # ------------------------------------------------------------------- run
     async def start(self) -> None:
+        self.store.reset_connections()  # only the running server owns connection state
         self.queue = asyncio.Queue(maxsize=int(self.cfg["pipeline"]["queue_size"]))
         self._stop = asyncio.Event()
         loop = asyncio.get_running_loop()

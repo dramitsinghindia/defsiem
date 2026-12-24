@@ -77,7 +77,7 @@ jobs:
         if: always()
         run: |
           Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
-          $r = @(Invoke-ScriptAnalyzer -Path packaging/windows, tests/windows -Recurse -Severity Error)
+          $r = @(foreach ($p in "packaging/windows", "tests/windows") { Invoke-ScriptAnalyzer -Path $p -Recurse -Severity Error })
           foreach ($d in $r) { Write-Host "::error title=PSScriptAnalyzer::$($d.ScriptName):$($d.Line) $($d.RuleName): $($d.Message)" }
           if ($r.Count -gt 0) { exit 1 }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
