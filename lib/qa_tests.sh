@@ -51,6 +51,7 @@ QA_CURL_CFG=""
 QA_ADMIN_PASSWORD=""
 QA_PF_PID=""
 QA_ALERT_INDEX=""
+QA_SUMMARY=()
 QA_MARKER=""
 QA_AGENT_POD=""
 QA_SERVER_POD=""
@@ -461,6 +462,7 @@ _qa_verify_defsiem_alert() {
         out="$(_qa_defsiem_api "/api/v1/alerts?q=${QA_MARKER}" 2>/dev/null || true)"
         if jq -e '.total >= 1' <<<"${out}" >/dev/null 2>&1; then
             log_success "DefSIEM raised: $(jq -r '[.items[].rule_id] | unique | join(", ")' <<<"${out}") for marker ${QA_MARKER}."
+            QA_SUMMARY+=("DefSIEM alerts for ${QA_MARKER}: $(jq -r '[.items[].rule_id] | unique | join(", ")' <<<"${out}")")
             return 0
         fi
         sleep 3
@@ -514,6 +516,7 @@ _qa_verify_dc() {
         if (( hits > 0 )); then
             QA_ALERT_INDEX="$(jq -r '.hits.hits[0]._index' <<<"${resp}")"
             log_success "Alert indexed on DC in '${QA_ALERT_INDEX}': $(jq -c '.hits.hits[0]._source' <<<"${resp}")"
+            QA_SUMMARY+=("DC OpenSearch: alert $(jq -r '.hits.hits[0]._source.rule.id' <<<"${resp}") indexed in ${QA_ALERT_INDEX}")
             return 0
         fi
         # Logcollector only reads lines appended after it opened the file; re-inject periodically.
@@ -539,6 +542,7 @@ _qa_verify_ism_attached() {
     [[ "${policy}" == "defsiem-alerts-lifecycle" ]] \
         || log_error "ISM policy 'defsiem-alerts-lifecycle' not attached to ${QA_ALERT_INDEX} (got '${policy}')."
     log_success "ISM hot(180d) -> warm -> cold policy attached to ${QA_ALERT_INDEX}."
+    QA_SUMMARY+=("ISM: defsiem-alerts-lifecycle attached to ${QA_ALERT_INDEX}")
 }
 
 _qa_verify_dashboards() {
@@ -548,6 +552,7 @@ _qa_verify_dashboards() {
             || log_error "Dashboards saved object '${id}' missing."
     done
     log_success "Dashboards: index pattern 'defsiem-alerts-*' and 'DefSIEM Overview' dashboard present."
+    QA_SUMMARY+=("Dashboards: 'DefSIEM Overview' provisioned")
 }
 
 # -----------------------------------------------------------------------------
@@ -563,6 +568,7 @@ _qa_verify_dr() {
         hits="$(_qa_hits "$(_qa_search_marker "${base}")")"
         if [[ "${status}" == "SYNCING" ]] && (( hits > 0 )); then
             log_success "CCR verified: ${QA_ALERT_INDEX} is SYNCING on DR and holds the alert (${hits} hit(s))."
+            QA_SUMMARY+=("DR OpenSearch: ${QA_ALERT_INDEX} SYNCING via CCR, ${hits} matching hit(s)")
             return 0
         fi
         sleep 10
@@ -686,6 +692,11 @@ run_integration_tests() {
     _qa_verify_dr                      # J
 
     log_success "E2E QA passed: Agent -(mTLS)-> DefSIEM server -> Fluent Bit -> DC OpenSearch -> CCR(mTLS) -> DR."
+    if [[ -n "${GITHUB_ACTIONS:-}" ]]; then
+        local IFS=$'\n'
+        local text="${QA_SUMMARY[*]}"
+        echo "::notice title=K8s geo-HA E2E passed::${text//$'\n'/%0A}"
+    fi
     trap - EXIT
     _qa_teardown                       # K
     mark_step_done "qa_integration"
