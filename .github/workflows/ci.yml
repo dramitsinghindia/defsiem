@@ -68,6 +68,8 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e ".[test]"
       - name: pytest (includes the real Windows Event Log API tests)
+        env:
+          DEFSIEM_REQUIRE_EVENTLOG: "1"   # the runner is elevated: never skip the real API test
         run: python -m pytest -o addopts="" -q
       - name: Build self-contained agent package
         run: ./packaging/windows/build.ps1 -OutDir output/windows

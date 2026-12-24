@@ -3,6 +3,7 @@
 Portable tests drive EventLogChannel with a fake wevtapi; the tests marked
 ``windows`` use the real Event Log API and only run on Windows (CI).
 """
+import os
 import re
 import subprocess
 import sys
@@ -129,7 +130,7 @@ def test_real_event_log_roundtrip(tmp_path):
                           capture_output=True, text=True, encoding="utf-8", errors="replace")
     if proc.returncode != 0:
         detail = (proc.stdout + proc.stderr).strip()
-        if "access is denied" in detail.lower():
+        if "access is denied" in detail.lower() and not os.environ.get("DEFSIEM_REQUIRE_EVENTLOG"):
             pytest.skip(f"eventcreate requires an elevated session: {detail}")
         pytest.fail(f"eventcreate failed ({proc.returncode}): {detail}")
     found = None

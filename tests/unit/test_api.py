@@ -1,3 +1,4 @@
+import asyncio
 import io
 
 import pytest
@@ -9,14 +10,23 @@ from defsiem.server.core import DefSIEMServer
 
 ADMIN_PW = "Adm1n-Passw0rd!"
 
+def _queue(maxsize):
+    """asyncio.Queue for tests that drive the API outside a running loop.
+
+    Python 3.9 binds a queue to the current event loop at construction, and
+    get_event_loop() fails once an earlier test's asyncio.run() cleared it.
+    """
+    asyncio.set_event_loop(asyncio.new_event_loop())
+    return asyncio.Queue(maxsize=maxsize)
+
+
 
 @pytest.fixture
 def env(server_cfg, tmp_path, monkeypatch):
     keygen(str(tmp_path / "bk.pem"), str(tmp_path / "bk.pub"))
     monkeypatch.setenv("DEFSIEM_ADMIN_PASSWORD", ADMIN_PW)
     srv = DefSIEMServer(server_cfg(bundles={"trust_keys": [str(tmp_path / "bk.pub")]}))
-    import asyncio
-    srv.queue = asyncio.Queue(maxsize=100)
+    srv.queue = _queue(100)
     client = TestClient(create_app(srv))
     return srv, client, tmp_path
 
@@ -149,6 +159,5 @@ def test_bootstrap_secrets_from_env_ignore_trailing_newline(server_cfg, monkeypa
     monkeypatch.setenv("DEFSIEM_ENROLLMENT_TOKEN", "abc123token\n")
     srv = DefSIEMServer(server_cfg())
     assert srv.store.consume_enrollment_token("abc123token")
-    import asyncio
-    srv.queue = asyncio.Queue(maxsize=10)
+    srv.queue = _queue(10)
     assert login(TestClient(create_app(srv)))

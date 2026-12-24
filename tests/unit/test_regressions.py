@@ -35,6 +35,16 @@ def _write_tar(path, entries):
             info.size = len(data)
             tout.addfile(info, io.BytesIO(data))
 
+def _queue(maxsize):
+    """asyncio.Queue for tests that drive the API outside a running loop.
+
+    Python 3.9 binds a queue to the current event loop at construction, and
+    get_event_loop() fails once an earlier test's asyncio.run() cleared it.
+    """
+    asyncio.set_event_loop(asyncio.new_event_loop())
+    return asyncio.Queue(maxsize=maxsize)
+
+
 
 def _rewrite_signed(src, dst, key_path, mutate):
     with tarfile.open(src, "r:gz") as tin:
@@ -66,7 +76,7 @@ def bundle_source(tmp_path):
 def api_env(server_cfg, tmp_path, monkeypatch):
     monkeypatch.setenv("DEFSIEM_ADMIN_PASSWORD", "Adm1n-Passw0rd!")
     srv = DefSIEMServer(server_cfg(bundles={"trust_keys": []}))
-    srv.queue = asyncio.Queue(maxsize=100)
+    srv.queue = _queue(100)
     client = TestClient(create_app(srv))
     r = client.post("/api/v1/auth/login", json={"username": "admin", "password": "Adm1n-Passw0rd!"})
     assert r.status_code == 200, r.text
@@ -327,7 +337,7 @@ def test_handle_agent_rejects_malformed_messages(server_cfg):
     async def scenario():
         srv = DefSIEMServer(server_cfg())
         srv.store.register_agent("agt-test", "web", "fp", "127.0.0.1")
-        srv.queue = asyncio.Queue(maxsize=10)
+        srv.queue = _queue(10)
         srv._peer_agent = lambda writer: srv.store.get_agent("agt-test")
         reader = asyncio.StreamReader()
         lines = [
