@@ -296,7 +296,7 @@ _qa_create_defsiem_secrets() {
     podman run --rm --user 0 -v "${d}:/out:Z" "${QA_IMAGE}" pki init --out /out "${sans[@]}" >/dev/null
     # Console admin password must satisfy the product password policy (>=12 chars, 3 classes).
     printf 'Qa-%s-9z' "$(openssl rand -hex 12)" > "${s}/defsiem-admin-password"
-    openssl rand -hex 32 > "${s}/defsiem-enrollment-token"
+    printf '%s' "$(openssl rand -hex 32)" > "${s}/defsiem-enrollment-token"
     chmod 0600 "${s}"/defsiem-* "${d}"/*
     jq -n --rawfile pw "${s}/defsiem-admin-password" '{username: "admin", password: $pw}' > "${s}/defsiem-login.json"
     chmod 0600 "${s}/defsiem-login.json"

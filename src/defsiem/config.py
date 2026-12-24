@@ -159,8 +159,9 @@ def split_hostport(value: str, default_port: int = 0) -> tuple:
 
 
 def read_secret(env: str = "", file: str = "") -> Optional[str]:
-    if env and os.environ.get(env):
-        return os.environ[env]
+    if env and os.environ.get(env, "").strip():
+        # Kubernetes Secrets created from files often carry a trailing newline.
+        return os.environ[env].strip()
     if file and os.path.exists(file):
         with open(file, "r", encoding="utf-8") as fh:
             return fh.read().strip()

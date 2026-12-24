@@ -142,3 +142,13 @@ def test_metrics_endpoint(env):
     seed_alert(srv)
     body = c.get("/metrics").text
     assert "defsiem_alerts_total" in body and "defsiem_rules_loaded" in body
+
+
+def test_bootstrap_secrets_from_env_ignore_trailing_newline(server_cfg, monkeypatch):
+    monkeypatch.setenv("DEFSIEM_ADMIN_PASSWORD", ADMIN_PW + "\n")
+    monkeypatch.setenv("DEFSIEM_ENROLLMENT_TOKEN", "abc123token\n")
+    srv = DefSIEMServer(server_cfg())
+    assert srv.store.consume_enrollment_token("abc123token")
+    import asyncio
+    srv.queue = asyncio.Queue(maxsize=10)
+    assert login(TestClient(create_app(srv)))
