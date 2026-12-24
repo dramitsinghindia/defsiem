@@ -1,0 +1,19 @@
+DefSIEM Tier-0 Build Suite
+Copyright (C) 2026 DefSIEM contributors
+
+The scripts, manifests and documentation in this repository are licensed under
+the GNU Affero General Public License v3.0 (see LICENSE).
+
+This suite downloads, modifies and packages third-party software at build time.
+None of that software is stored in this repository, and each component remains
+under its own license:
+
+  * Wazuh (https://github.com/wazuh/wazuh, https://github.com/wazuh/wazuh-packages)
+    - GNU General Public License v2. Packages produced by this suite are
+      derivative works of Wazuh and are distributed under GPLv2; the
+      corresponding (rebranded) source archive is emitted to output/source/.
+  * OpenSearch and OpenSearch Dashboards - Apache License 2.0
+  * Fluent Bit - Apache License 2.0
+
+"Wazuh" is a registered trademark of Wazuh, Inc. DefSIEM is an independent
+project and is not affiliated with, sponsored or endorsed by Wazuh, Inc.

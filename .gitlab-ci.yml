@@ -1,0 +1,58 @@
+# GitLab mirror of .github/workflows (lint/test on every pipeline, release on tags).
+stages: [lint, build, security, test, release]
+
+variables:
+  GIT_STRATEGY: clone
+
+lint:
+  stage: lint
+  image: docker.io/library/ubuntu:24.04
+  script:
+    - apt-get update -qq && apt-get install -y -qq shellcheck yamllint jq openssl gnupg python3-yaml git
+    - shellcheck -x -S style defsiem_build.sh lib/*.sh tests/*.sh
+    - yamllint -s .
+    - tests/run_tests.sh
+
+.build_base:
+  stage: build
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v/
+  script:
+    - sudo -E ./defsiem_build.sh --target "$TARGET"
+  artifacts:
+    paths: [output/]
+    expire_in: 1 week
+
+build_manager:
+  extends: .build_base
+  variables: {TARGET: manager}
+
+build_agents:
+  extends: .build_base
+  variables: {TARGET: agents}
+
+build_windows:
+  extends: .build_base
+  variables: {TARGET: windows}
+
+sbom_sign:
+  stage: security
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v/
+  script:
+    - sudo -E ./defsiem_build.sh --target sbom
+    - sudo -E ./defsiem_build.sh --target sign
+  needs: [build_manager, build_agents, build_windows]
+  artifacts:
+    paths: [output/]
+
+integration_test:
+  stage: test
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v/
+  script:
+    - sudo -E SMOKE_TESTS=1 ./defsiem_build.sh --target smoke
+  needs: [build_manager, build_agents]
+  artifacts:
+    when: on_failure
+    paths: [output/qa-k8s-diagnostics/]

@@ -1,0 +1,13 @@
+# DefSIEM Manager (+Fluent Bit sidecar) and Agent. Apply with: kubectl apply -k deploy/k8s/defsiem
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: defsiem-dc
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: defsiem
+      defsiem.io/site: dc
+    includeSelectors: false
+resources:
+  - 10-manager-config.yaml
+  - 20-manager.yaml
+  - 30-agent.yaml

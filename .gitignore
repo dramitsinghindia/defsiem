@@ -9,3 +9,8 @@ output/
 *.pem
 *.key
 kubeconfig
+defsiem_build/
+.ccache/
+*.pfx
+*.p12
+keys/

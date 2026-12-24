@@ -1,0 +1,7 @@
+# Default owners for everything in the repository
+*                         @dramitsinghindia
+# Security-sensitive areas
+/lib/signing.sh           @dramitsinghindia
+/lib/qa_tests.sh          @dramitsinghindia
+/deploy/k8s/              @dramitsinghindia
+/.github/workflows/       @dramitsinghindia

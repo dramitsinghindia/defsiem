@@ -232,6 +232,7 @@ _qa_bcrypt() {
     line="${line//$'\r'/}"
     line="${line//$'\n'/}"
     # OpenSearch's BCrypt verifier expects the $2a$/$2b$ prefix; htpasswd emits $2y$.
+    # shellcheck disable=SC2016 # literal bcrypt prefixes, not expansions
     if [[ "${line}" == '$2y$'* ]]; then
         line='$2a$'"${line#\$2y\$}"
     fi
@@ -319,8 +320,8 @@ _qa_apply_namespaces() {
 
 _qa_apply_opensearch() {
     log_info "C. Applying DC and DR OpenSearch manifests..."
-    _qa_kubectl apply -f "$(_qa_k8s_dir)/dc/"
-    _qa_kubectl apply -f "$(_qa_k8s_dir)/dr/"
+    _qa_kubectl apply -k "$(_qa_k8s_dir)/dc"
+    _qa_kubectl apply -k "$(_qa_k8s_dir)/dr"
 }
 
 _qa_wait_opensearch() {
@@ -406,7 +407,7 @@ _qa_deploy_defsiem() {
     kind load image-archive "${QA_WORK_DIR}/manager.tar" --name "${QA_CLUSTER_NAME}"
     kind load image-archive "${QA_WORK_DIR}/agent.tar" --name "${QA_CLUSTER_NAME}"
 
-    _qa_kubectl apply -f "$(_qa_k8s_dir)/defsiem/"
+    _qa_kubectl apply -k "$(_qa_k8s_dir)/defsiem"
     _qa_kubectl -n "${QA_NS_DC}" rollout status deployment/defsiem-manager --timeout="${QA_ROLLOUT_TIMEOUT}"
     _qa_kubectl -n "${QA_NS_DC}" rollout status deployment/defsiem-agent --timeout="${QA_ROLLOUT_TIMEOUT}"
 

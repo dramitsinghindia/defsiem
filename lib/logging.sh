@@ -17,17 +17,24 @@ log_error()   { echo -e "${RED}[ERROR] $(date -u +'%Y-%m-%dT%H:%M:%SZ') - $1${NC
 emit_telemetry() {
     local status="$1"
     local message="$2"
-    if [[ "${ENABLE_TELEMETRY}" == "1" && -n "${SLACK_WEBHOOK_URL:-}" ]]; then
-        local payload="{\"text\": \"*DefSIEM Build ${status}*: ${message} (Version: ${VERSION})\"}"
-        curl -s -X POST -H 'Content-type: application/json' --data "${payload}" "${SLACK_WEBHOOK_URL}" || true
+    if [[ "${ENABLE_TELEMETRY:-0}" == "1" && -n "${SLACK_WEBHOOK_URL:-}" ]]; then
+        # jq-free JSON escaping of quotes/backslashes; payload never on argv.
+        local host text
+        host="$(hostname -s 2>/dev/null || echo unknown)"
+        text="*DefSIEM Build ${status}*: ${message} (Version: ${VERSION:-unknown}, host: ${host})"
+        text="${text//\\/\\\\}"; text="${text//\"/\\\"}"
+        printf '{"text": "%s"}' "${text}" | curl -s --max-time 10 -X POST \
+            -H 'Content-type: application/json' --data-binary @- "${SLACK_WEBHOOK_URL}" >/dev/null || true
     fi
 }
 
 error_handler() {
-    local exit_code=$1
-    local line_no=$2
+    local exit_code="$1"
+    local line_no="$2"
     local command="$3"
-    log_error "Command '${command}' failed at line ${line_no} with exit code ${exit_code}."
-    emit_telemetry "FAILED" "Command '${command}' failed at line ${line_no}."
+    trap - ERR
+    # Notify BEFORE logging: log_error exits the process.
+    emit_telemetry "FAILED" "Command '${command}' failed at line ${line_no} (exit ${exit_code})."
+    echo -e "${RED}[ERROR] $(date -u +'%Y-%m-%dT%H:%M:%SZ') - Command '${command}' failed at line ${line_no} with exit code ${exit_code}.${NC}"
     exit "${exit_code}"
 }

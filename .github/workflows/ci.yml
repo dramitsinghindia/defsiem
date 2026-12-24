@@ -1,0 +1,90 @@
+# Fast quality gate: runs on every push and pull request (no root, no cluster).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  KUBECONFORM_VERSION: v0.8.0
+  K8S_SCHEMA_VERSION: 1.31.0
+
+jobs:
+  lint:
+    name: Lint (shellcheck, yamllint)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: shellcheck
+        run: shellcheck -x -S style defsiem_build.sh lib/*.sh tests/*.sh
+      - name: yamllint
+        run: |
+          pipx install yamllint
+          yamllint -s .
+
+  test:
+    name: Unit and conformance tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Dependencies
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq jq gnupg python3-yaml
+      - name: tests/run_tests.sh
+        run: tests/run_tests.sh
+
+  k8s-validate:
+    name: Kubernetes schema validation
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install kubeconform
+        run: |
+          curl -sSfL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin kubeconform
+      - name: Validate every kustomization (bases + production overlays)
+        run: |
+          set -euo pipefail
+          for k in $(find deploy/k8s -name kustomization.yaml -printf '%h\n' | sort); do
+            echo "::group::${k}"
+            kubectl kustomize "${k}" | kubeconform -strict -summary -kubernetes-version "${K8S_SCHEMA_VERSION}" -
+            echo "::endgroup::"
+          done
+
+  security:
+    name: Secret and IaC scanning
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: gitleaks (fails on any committed secret)
+        run: docker run --rm -v "${PWD}:/repo" ghcr.io/gitleaks/gitleaks:v8.30.1 git --redact --verbose /repo
+      - name: Trivy IaC misconfiguration scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: config
+          scan-ref: deploy/k8s
+          severity: HIGH,CRITICAL
+          format: sarif
+          output: trivy-config.sarif
+          # Report-only: OpenSearch needs a privileged sysctl init container and
+          # root-then-drop for memlock; findings are reviewed in Code Scanning.
+          exit-code: "0"
+      - name: Upload Trivy results to Code Scanning
+        if: always()
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: trivy-config.sarif

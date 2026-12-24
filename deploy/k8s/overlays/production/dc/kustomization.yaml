@@ -1,0 +1,21 @@
+# PRODUCTION overlay for the DC site (the base is clamped for CI runners).
+#   kubectl apply -k deploy/k8s/overlays/production/dc
+# Sizing: 8Gi heap (<=50% of the 16Gi limit, below the 32Gi compressed-oops
+# ceiling), 500Gi per node. Tune storageClassName to your CSI driver.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../../dc
+labels:
+  - pairs:
+      defsiem.io/environment: production
+    includeSelectors: false
+patches:
+  - path: statefulset-sizing.yaml
+  - target:
+      kind: Deployment
+      name: opensearch-dashboards
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 2

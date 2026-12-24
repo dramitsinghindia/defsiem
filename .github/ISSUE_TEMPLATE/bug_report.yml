@@ -1,0 +1,30 @@
+name: Bug report
+description: Report a build, packaging or deployment defect (not security issues - see SECURITY.md)
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Suite version / commit
+      description: Output of `./defsiem_build.sh --version` and `git rev-parse --short HEAD`
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options: [build, rebrand, sbom/scan, signing, k8s manifests, setup_opensearch.sh, e2e qa, ci]
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant part of output/build_*.log or output/qa-k8s-diagnostics/ (redact secrets)
+      render: text

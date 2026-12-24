@@ -2,7 +2,12 @@
 # =============================================================================
 # lib/setup_opensearch.sh - DefSIEM Geo-Distributed OpenSearch Site Bootstrap
 # -----------------------------------------------------------------------------
-# Execute:  OPENSEARCH_PASSWORD=... bash lib/setup_opensearch.sh --role dc|dr [opts]
+# Execute:  OPENSEARCH_PASSWORD=... bash lib/setup_opensearch.sh --role ROLE [opts]
+#   dc          primary: ISM, index template, ingest identity, Dashboards objects
+#   dr          follower: remote cluster, bandwidth guardrails, CCR auto-follow
+#   status      read-only health/replication/ISM report (safe for monitoring)
+#   dr-promote  DISASTER FAILOVER: stop CCR and make DR indices writable
+#               (irreversible; requires --confirm)
 # Sourced:  defsiem_build.sh sources every lib/*.sh. When sourced, this file only
 #           defines functions (sos_* namespace); sos_main is guarded below.
 #
@@ -60,6 +65,8 @@ sos_defaults() {
     SOS_MAX_FILE_CHUNKS=2
     SOS_OPS_BATCH_SIZE=20000
     SOS_READERS_PER_SHARD=1
+    # Failover
+    SOS_CONFIRM=0
     # Runtime
     SOS_TMP=""
     SOS_CURL_CFG=""
@@ -69,17 +76,18 @@ sos_defaults() {
 
 sos_usage() {
     cat <<'USAGE'
-Usage: OPENSEARCH_PASSWORD=<pw> setup_opensearch.sh --role dc|dr --url <https://host:port> --cacert <ca.pem> [options]
+Usage: OPENSEARCH_PASSWORD=<pw> setup_opensearch.sh --role dc|dr|status|dr-promote --url <https://host:port> --cacert <ca.pem> [options]
 
 Common:
-  --role dc|dr                  Site role to configure (required)
+  --role ROLE                   dc | dr | status | dr-promote (required)
   --url URL                     OpenSearch REST endpoint of THIS site (required)
   --cacert FILE                 Root CA used to verify the REST endpoint (required)
   --user NAME                   Admin user (default: admin)
   --timeout SECONDS             Max wait for readiness gates (default: 600)
 
 DC (--role dc):
-  --dashboards-url URL          OpenSearch Dashboards endpoint (required for dc)
+  --dashboards-url URL          OpenSearch Dashboards endpoint (omit to skip saved objects,
+                                e.g. when re-running dc against a promoted DR site)
   --index-pattern PATTERN       Default: defsiem-alerts-*
   --hot-age AGE                 Hot residency before warm (default: 180d = 6 months)
   --cold-age AGE                Index age at which warm -> cold (default: 365d)
@@ -97,6 +105,14 @@ DR (--role dr):
   --max-file-chunks N           Concurrent CCR file chunks (default: 2)
   --ops-batch-size N            Ops per CCR changes fetch (default: 20000)
   --readers-per-shard N         Concurrent CCR readers per shard (default: 1)
+
+Status (--role status):          Prints cluster health, remote links, CCR follower
+                                 state and ISM state; exit 2 if anything is unhealthy.
+
+Failover (--role dr-promote):
+  --leader-alias NAME           Remote alias whose followers are promoted (default: dc-leader)
+  --confirm                     Required. Stops replication permanently: followers
+                                become normal writable indices and cannot resume.
 USAGE
 }
 
@@ -123,6 +139,7 @@ sos_parse_args() {
             --max-file-chunks)   SOS_MAX_FILE_CHUNKS="${2:-}"; shift 2 ;;
             --ops-batch-size)    SOS_OPS_BATCH_SIZE="${2:-}"; shift 2 ;;
             --readers-per-shard) SOS_READERS_PER_SHARD="${2:-}"; shift 2 ;;
+            --confirm)           SOS_CONFIRM=1; shift ;;
             -h|--help)           sos_usage; exit 0 ;;
             *) sos_usage >&2; sos_die "Unknown argument: $1" ;;
         esac
@@ -131,7 +148,10 @@ sos_parse_args() {
 
 sos_validate() {
     local size_re='^[0-9]+(b|kb|mb|gb)$' age_re='^[0-9]+(d|h|m|s)$' int_re='^[0-9]+$'
-    [[ "${SOS_ROLE}" == "dc" || "${SOS_ROLE}" == "dr" ]] || sos_die "--role must be 'dc' or 'dr'"
+    case "${SOS_ROLE}" in
+        dc|dr|status|dr-promote) ;;
+        *) sos_die "--role must be one of: dc, dr, status, dr-promote" ;;
+    esac
     [[ "${SOS_URL}" =~ ^https:// ]] || sos_die "--url must be an https:// endpoint"
     SOS_URL="${SOS_URL%/}"
     [[ -r "${SOS_CACERT}" ]] || sos_die "--cacert '${SOS_CACERT}' is not readable"
@@ -139,13 +159,18 @@ sos_validate() {
     [[ "${SOS_TIMEOUT}" =~ ${int_re} ]] || sos_die "--timeout must be an integer"
 
     if [[ "${SOS_ROLE}" == "dc" ]]; then
-        [[ "${SOS_DASHBOARDS_URL}" =~ ^https?:// ]] || sos_die "--dashboards-url is required for --role dc"
-        SOS_DASHBOARDS_URL="${SOS_DASHBOARDS_URL%/}"
+        if [[ -n "${SOS_DASHBOARDS_URL}" ]]; then
+            [[ "${SOS_DASHBOARDS_URL}" =~ ^https?:// ]] || sos_die "--dashboards-url must be an http(s):// URL"
+            SOS_DASHBOARDS_URL="${SOS_DASHBOARDS_URL%/}"
+        fi
         [[ "${SOS_HOT_AGE}" =~ ${age_re} ]]  || sos_die "--hot-age must look like 180d"
         [[ "${SOS_COLD_AGE}" =~ ${age_re} ]] || sos_die "--cold-age must look like 365d"
         [[ "${SOS_HOT_REPLICAS}" =~ ${int_re} ]]  || sos_die "--hot-replicas must be an integer"
         [[ "${SOS_WARM_REPLICAS}" =~ ${int_re} ]] || sos_die "--warm-replicas must be an integer"
-    else
+    elif [[ "${SOS_ROLE}" == "dr-promote" ]]; then
+        [[ "${SOS_LEADER_ALIAS}" =~ ^[a-z0-9_-]+$ ]] || sos_die "--leader-alias must match [a-z0-9_-]+"
+        (( SOS_CONFIRM == 1 )) || sos_die "dr-promote is irreversible: re-run with --confirm"
+    elif [[ "${SOS_ROLE}" == "dr" ]]; then
         [[ -n "${SOS_LEADER_SEEDS}" ]] || sos_die "--leader-seeds is required for --role dr"
         [[ "${SOS_LEADER_ALIAS}" =~ ^[a-z0-9_-]+$ ]] || sos_die "--leader-alias must match [a-z0-9_-]+"
         [[ "${SOS_MAX_BYTES_PER_SEC}" =~ ${size_re} ]] || sos_die "--max-bytes-per-sec must look like 20mb"
@@ -549,7 +574,11 @@ sos_role_dc() {
     sos_dc_push_ism_policy
     sos_dc_push_index_template
     sos_dc_push_ingest_identity
-    sos_dc_push_dashboards
+    if [[ -n "${SOS_DASHBOARDS_URL}" ]]; then
+        sos_dc_push_dashboards
+    else
+        sos_warn "No --dashboards-url given: skipping Dashboards saved objects."
+    fi
     sos_ok "DC site configuration complete."
 }
 
@@ -638,6 +667,97 @@ sos_role_dr() {
     sos_ok "DR site configuration complete."
 }
 
+
+# =============================================================================
+# STATUS ROLE (read-only; exit 2 when degraded so it can back a cron/probe)
+# =============================================================================
+sos_role_status() {
+    local degraded=0 health idx status
+    sos_call GET "${SOS_URL}/_cluster/health"
+    health="$(jq -r '.status' <<<"${SOS_BODY}")"
+    sos_info "cluster=$(jq -r '.cluster_name' <<<"${SOS_BODY}") status=${health} nodes=$(jq -r '.number_of_nodes' <<<"${SOS_BODY}") unassigned_shards=$(jq -r '.unassigned_shards' <<<"${SOS_BODY}")"
+    [[ "${health}" == "green" ]] || degraded=1
+
+    sos_call GET "${SOS_URL}/_cat/nodeattrs?format=json&h=node,attr,value"
+    sos_info "tiers: $(jq -r '[.[] | select(.attr == "temp") | "\(.node)=\(.value)"] | join(" ")' <<<"${SOS_BODY}")"
+
+    sos_call GET "${SOS_URL}/_remote/info"
+    if [[ "$(jq 'length' <<<"${SOS_BODY}")" != "0" ]]; then
+        while IFS=$'\t' read -r alias connected nodes; do
+            sos_info "remote=${alias} connected=${connected} node_connections=${nodes}"
+            [[ "${connected}" == "true" ]] || degraded=1
+        done < <(jq -r 'to_entries[] | [.key, (.value.connected|tostring), (.value.num_nodes_connected|tostring)] | @tsv' <<<"${SOS_BODY}")
+
+        if sos_request GET "${SOS_URL}/_plugins/_replication/follower_stats" && [[ "${SOS_STATUS}" == "200" ]]; then
+            for idx in $(jq -r '.index_stats // {} | keys[]' <<<"${SOS_BODY}"); do
+                sos_request GET "${SOS_URL}/_plugins/_replication/${idx}/_status" || true
+                status="$(jq -r '.status // "UNKNOWN"' <<<"${SOS_BODY}" 2>/dev/null || echo UNKNOWN)"
+                sos_info "follower=${idx} replication=${status}"
+                [[ "${status}" == "SYNCING" || "${status}" == "BOOTSTRAPPING" ]] || degraded=1
+            done
+        fi
+    fi
+
+    if sos_request GET "${SOS_URL}/_plugins/_ism/explain/${SOS_INDEX_PATTERN}" && [[ "${SOS_STATUS}" == "200" ]]; then
+        while IFS=$'\t' read -r idx policy state failed; do
+            sos_info "ism index=${idx} policy=${policy} state=${state} failed=${failed}"
+            [[ "${failed}" == "true" ]] && degraded=1
+        done < <(jq -r 'to_entries[] | select(.value | type == "object") |
+                        [.key, (.value["index.plugins.index_state_management.policy_id"] // .value.policy_id // "none"),
+                         (.value.state.name // "pending"), ((.value.info.failed // false)|tostring)] | @tsv' <<<"${SOS_BODY}")
+    fi
+
+    if (( degraded )); then
+        sos_warn "Site at ${SOS_URL} is DEGRADED."
+        exit 2
+    fi
+    sos_ok "Site at ${SOS_URL} is healthy."
+}
+
+# =============================================================================
+# DR-PROMOTE ROLE (failover). Irreversible by design: OpenSearch CCR cannot
+# resume a follower after _stop. Re-seed the old DC from DR before failback.
+# =============================================================================
+sos_role_dr_promote() {
+    local body="${SOS_TMP}/promote.json" idx promoted=0
+    sos_warn "PROMOTING DR at ${SOS_URL}: replication from '${SOS_LEADER_ALIAS}' will be stopped permanently."
+    sos_wait_for_cluster
+
+    # 1. Stop auto-follow first so no new followers appear mid-promotion.
+    jq -n --arg a "${SOS_LEADER_ALIAS}" --arg n "${SOS_AUTOFOLLOW_NAME}" \
+        '{ "leader_alias": $a, "name": $n }' > "${body}"
+    sos_request DELETE "${SOS_URL}/_plugins/_replication/_autofollow" "${body}" || sos_die "Transport failure deleting auto-follow rule"
+    case "${SOS_STATUS}" in
+        2??) sos_ok "Auto-follow rule '${SOS_AUTOFOLLOW_NAME}' removed." ;;
+        404) sos_warn "Auto-follow rule '${SOS_AUTOFOLLOW_NAME}' not present." ;;
+        *)   sos_die "Could not remove auto-follow rule (HTTP ${SOS_STATUS}): $(sos_trunc "${SOS_BODY}")" ;;
+    esac
+
+    # 2. Stop every follower index -> becomes a regular, writable index.
+    sos_call GET "${SOS_URL}/_plugins/_replication/follower_stats"
+    printf '{}' > "${body}"
+    for idx in $(jq -r '.index_stats // {} | keys[]' <<<"${SOS_BODY}"); do
+        sos_request POST "${SOS_URL}/_plugins/_replication/${idx}/_stop" "${body}" || sos_die "Transport failure stopping ${idx}"
+        if [[ "${SOS_STATUS}" =~ ^2 ]]; then
+            sos_ok "Promoted '${idx}' to writable."
+            promoted=$(( promoted + 1 ))
+        else
+            sos_die "Failed to stop replication on '${idx}' (HTTP ${SOS_STATUS}): $(sos_trunc "${SOS_BODY}")"
+        fi
+    done
+
+    # 3. Drop the remote link so the old leader cannot be written to by mistake.
+    jq -n --arg a "${SOS_LEADER_ALIAS}" '{ "persistent": {
+        ("cluster.remote." + $a + ".seeds"): null,
+        ("cluster.remote." + $a + ".mode"): null,
+        ("cluster.remote." + $a + ".transport.compress"): null,
+        ("cluster.remote." + $a + ".transport.ping_schedule"): null,
+        ("cluster.remote." + $a + ".skip_unavailable"): null } }' > "${body}"
+    sos_call PUT "${SOS_URL}/_cluster/settings" "${body}"
+
+    sos_ok "DR promotion complete: ${promoted} index(es) writable. Next: run '--role dc' against this site, then repoint Fluent Bit (OPENSEARCH_HOST) to DR."
+}
+
 # =============================================================================
 sos_main() {
     sos_defaults
@@ -649,6 +769,8 @@ sos_main() {
     case "${SOS_ROLE}" in
         dc) sos_role_dc ;;
         dr) sos_role_dr ;;
+        status) sos_role_status ;;
+        dr-promote) sos_role_dr_promote ;;
     esac
 }
 

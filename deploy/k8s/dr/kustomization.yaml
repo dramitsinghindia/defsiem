@@ -1,0 +1,14 @@
+# Base for the DR OpenSearch site. Apply with: kubectl apply -k deploy/k8s/dr
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: defsiem-dr
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: defsiem
+      defsiem.io/site: dr
+    includeSelectors: false
+resources:
+  - 10-opensearch-config.yaml
+  - 20-opensearch-services.yaml
+  - 30-opensearch-statefulset.yaml
+  - 50-opensearch-policy.yaml

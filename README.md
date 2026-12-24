@@ -1,96 +1,124 @@
-# 🛡️ DefSIEM Automated Build Suite (Easy Setup Guide)
+# DefSIEM — Tier-0 Build Suite & Geo-Distributed HA Platform
 
-Welcome! This tool is a "magic button" that takes the open-source Wazuh security software, completely renames it to **DefSIEM**, and packages it up so you can easily install it on Windows, Ubuntu, or RedHat/Rocky Linux servers.
+[![CI](https://github.com/dramitsinghindia/defsiem/actions/workflows/ci.yml/badge.svg)](https://github.com/dramitsinghindia/defsiem/actions/workflows/ci.yml)
+[![Release](https://github.com/dramitsinghindia/defsiem/actions/workflows/release.yml/badge.svg)](https://github.com/dramitsinghindia/defsiem/actions/workflows/release.yml)
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
 
-You don't need to be a software developer to use this. The script does all the heavy lifting for you!
+DefSIEM is an enterprise distribution of the open-source [Wazuh](https://github.com/wazuh/wazuh) SIEM/XDR.
+This repository is its **reproducible, supply-chain-hardened build suite** and its **reference
+deployment**: a geo-distributed, highly available OpenSearch backend (DC + DR) on Kubernetes.
 
----
+| Capability | What you get |
+|---|---|
+| **Packaging** | Manager RPM (EL8), Agent RPMs (EL8/9/10), Agent DEBs (Ubuntu 22.04/24.04), Agent MSI (Windows), built in isolated Podman containers |
+| **Rebrand** | Protocol-safe rename Wazuh → DefSIEM (paths, services, SELinux, RPM `Provides/Obsoletes` for in-place migration), systemd hardening |
+| **Supply chain** | Reproducible source archive (`SOURCE_DATE_EPOCH`), SPDX SBOMs (Syft), vulnerability gate (Grype), GPG/Authenticode signing, `SHA256SUMS`, SLSA v1 provenance |
+| **Data platform** | 3-node DC + 3-node DR OpenSearch, CCR over mTLS with WAN bandwidth guardrails, ISM hot (6 months) → warm → cold, external REST API, auto-provisioned Dashboards |
+| **Operations** | Checkpointed/resumable builds, run lock, health `status` probe, guarded DR promotion (failover), diagnostics bundle on failure |
+| **Quality gates** | shellcheck, yamllint, kubeconform, actionlint, architecture-conformance tests, gitleaks, Trivy IaC scan, full kind/Podman E2E |
 
-## 📖 What exactly does this do?
-Normally, modifying a massive software project requires hours of manual coding, downloading specific compilers, and complex setup. This suite automates everything. When you run it, it will:
-1. **Download the Source Code:** It grabs the latest code directly from the internet.
-2. **Safely Rename Everything:** It carefully changes "Wazuh" to "DefSIEM" across thousands of files without breaking the software.
-3. **Build in "Bubbles":** It creates temporary, invisible containers (like mini virtual machines) to build the software. This keeps your main computer perfectly clean.
-4. **Create Installers:** It creates the actual `.msi` (for Windows), `.rpm` (for RedHat/Rocky), and `.deb` (for Ubuntu) files you need to install the software.
-5. **Run Security Checks:** It scans the newly built software for vulnerabilities to ensure it is safe to use.
+## Architecture
 
----
-
-## 🛠️ Step 1: What You Need Before You Start
-
-You only need **one thing** to run this: a computer or server running **Rocky Linux 8 or 9** (or RedHat/AlmaLinux). 
-
-Open your terminal (command line) on that machine and copy-paste this exact command to install the few basic tools the script needs to run:
-
-```bash
-sudo dnf update -y
-sudo dnf install -y podman git tar sed util-linux unzip
-```
-*(Note: You **do not** need to install complex coding tools. The script handles all of that automatically inside its temporary bubbles.)*
-
----
-
-## ⚙️ Step 2: Configure Your Settings
-
-Inside the folder you downloaded, there is a text file called `build_settings.conf`. You can open this with any text editor (like Notepad, nano, or vim). 
-
-This is your control panel. You only need to change things here if you want to.
-* **`VERSION="4.14.8"`** - Change this number if you want to build a newer version in the future.
-* **`BRAND_NAME="defsiem"`** - The name of your custom software.
-* **`BUILD_WINDOWS_MSI=1`** - The `1` means "Yes, build this". If you don't need a Windows installer, change it to `0` to save time!
-
----
-
-## 🚀 Step 3: Run the Builder
-
-Once you are ready, open your terminal, go to the folder where you unzipped these files, and run this single command:
-
-```bash
-sudo ./defsiem_build.sh
+```mermaid
+flowchart LR
+  subgraph K8s["kind cluster (Podman)"]
+    subgraph DC["namespace: defsiem-dc"]
+      A[DefSIEM Agent] -- "1514/tcp events<br/>1515/tcp enrol" --> M[DefSIEM Manager]
+      M -- alerts.json --> V[(emptyDir)]
+      V --> F[Fluent Bit sidecar]
+      F -- "HTTPS, least-privilege user" --> O1[(OpenSearch DC x3<br/>hot / warm / cold)]
+      D[Dashboards<br/>DefSIEM Overview] --> O1
+    end
+    subgraph DR["namespace: defsiem-dr"]
+      O2[(OpenSearch DR x3<br/>CCR followers)]
+    end
+    O1 == "CCR over mTLS :9300<br/>compressed, rate-limited" ==> O2
+  end
+  T[Third-party tools] -- "REST NodePort 30920" --> O1
+  U[Analysts] -- "NodePort 30561" --> D
 ```
 
-**Now, go grab a coffee! ☕** 
-Depending on your computer's speed, this process will take anywhere from 10 to 30 minutes. You will see colorful text on the screen telling you exactly what phase it is currently working on. 
+Details: [docs/architecture.md](docs/architecture.md) · Runbook: [docs/operations.md](docs/operations.md) · Security: [SECURITY.md](SECURITY.md)
 
----
+## Quick start
 
-## 📦 Step 4: Collect Your Installers!
-
-Once the screen says **"[SUCCESS] Tier-0 Build Pipeline Completed Successfully!"**, you are done! 
-
-A new folder called `output` will magically appear. Inside, you will find your ready-to-use installers:
-
-* **Windows:** Look in `output/windows/` for your `.msi` file.
-* **Rocky/RedHat:** Look in `output/rpms/` for your `.rpm` files.
-* **Ubuntu/Debian:** Look in `output/debs/` for your `.deb` files.
-* **Security Reports:** Look in `output/sbom/` for security "nutrition labels" that you can hand to your cybersecurity team.
-
----
-
-## 🚑 Quick Troubleshooting
-
-* **"I got a Permission Denied error!"**
-  Make sure you typed `sudo` before running the script. It needs administrator rights to create the temporary building bubbles.
-* **"A build failed in the middle!"**
-  Don't panic. If your internet drops or a step fails, just run the command again: `sudo ./defsiem_build.sh`. It has a "resume" feature, meaning it will pick up exactly where it left off!
-* **"I want to start entirely from scratch."**
-  If you changed your configuration file and want to wipe the slate clean and start over, run: `sudo ./defsiem_build.sh --force-restart`
-
----
-
-## ☸️ Geo-Distributed HA QA (kind on Podman)
-
-`--target smoke` (with `SMOKE_TESTS=1`) runs an end-to-end Kubernetes test in `lib/qa_tests.sh`:
-
-- One `kind` cluster (`KIND_EXPERIMENTAL_PROVIDER=podman`) with namespaces `defsiem-dc` and `defsiem-dr`.
-- DC: 3-node OpenSearch StatefulSet (hot/warm/cold), REST API on NodePort `30920`, Dashboards on NodePort `30561`.
-- DR: 3-node OpenSearch StatefulSet behind a headless Service, following DC via Cross-Cluster Replication over mTLS (9300) with transport compression and chunk/bandwidth tuning.
-- DefSIEM Manager with a Fluent Bit sidecar (shared `emptyDir`) and a DefSIEM Agent on 1514/tcp.
-- `lib/setup_opensearch.sh --role dc|dr` configures ISM (180d hot → warm → cold), the index template, Dashboards saved objects ("DefSIEM Overview"), and CCR.
+**Host:** Rocky Linux / RHEL / AlmaLinux 8 or 9 (Ubuntu 22.04+ also works), rootful Podman.
 
 ```bash
-sudo SMOKE_TESTS=1 ./defsiem_build.sh --target smoke      # needs manager + EL9 agent RPMs already built
-sudo QA_KEEP_CLUSTER=1 SMOKE_TESTS=1 ./defsiem_build.sh --target smoke   # keep the cluster for debugging
+sudo dnf install -y podman git tar sed util-linux jq    # Ubuntu: apt install podman uuid-runtime jq
+git clone https://github.com/dramitsinghindia/defsiem.git && cd defsiem
+make test                         # hermetic checks, ~5 seconds, no root needed
+sudo ./defsiem_build.sh           # full pipeline: build -> SBOM -> sign -> E2E
 ```
 
-Requirements: rootful Podman, `kind`, `kubectl`, `jq`, `openssl`, `curl`, and ~8–10 GB RAM. Manifests live in `deploy/k8s/`.
+Artifacts land in `output/`:
+
+| Path | Contents |
+|---|---|
+| `output/rpms/manager/`, `output/rpms/agents/el{8,9,10}/` | RPM packages |
+| `output/debs/ubuntu{2204,2404}/` | DEB packages (+ `.asc` when signed) |
+| `output/windows/` | Agent MSI (Authenticode-signed when configured) |
+| `output/sbom/` | `*.spdx.json` SBOMs and `*.grype.json` vulnerability reports |
+| `output/SHA256SUMS[.asc]`, `output/provenance/slsa-provenance.json` | Integrity and provenance |
+
+### Targets
+
+| `--target` | Runs |
+|---|---|
+| `all` *(default)* | Every phase below |
+| `source` | Clone upstream, rebrand, reproducible source archive |
+| `manager` / `agents` / `windows` | Package builds for that family |
+| `sbom` | SBOM generation and vulnerability gate |
+| `sign` | Signing (if enabled), checksums, SLSA provenance |
+| `smoke` | Geo-distributed HA E2E on kind/Podman (needs manager + EL9 agent RPMs) |
+
+Other flags: `--resume` (default), `--force-restart`, `--clean`, `--version`, `--help`.
+Every phase is checkpointed — re-running after a failure resumes where it stopped.
+
+### Configuration
+
+All settings live in [`build_settings.conf`](build_settings.conf) (upstream tag, brand, targets,
+pinned images, scanners). **Secrets are read only from the environment** and only when signing:
+
+| Variable | Used for |
+|---|---|
+| `DEFSIEM_GPG_KEY_ID` | RPM signing, DEB detached signatures, `SHA256SUMS.asc` |
+| `DEFSIEM_WIN_CERT_PASS` | Authenticode PKCS#12 password for the MSI |
+| `QA_KEEP_CLUSTER=1` | Keep the kind cluster after `--target smoke` for debugging |
+
+## Kubernetes deployment
+
+Manifests are Kustomize bases with a production overlay:
+
+```bash
+kubectl apply -f deploy/k8s/00-namespaces.yaml
+kubectl apply -k deploy/k8s/dc                      # QA sizing (512m heap, 5Gi)
+kubectl apply -k deploy/k8s/overlays/production/dc  # production sizing (8g heap, 500Gi)
+```
+
+Site configuration and operations are driven by `lib/setup_opensearch.sh`:
+
+```bash
+export OPENSEARCH_PASSWORD=...                       # never on argv
+lib/setup_opensearch.sh --role dc     --url https://dc:9200 --cacert ca.pem --dashboards-url https://dash:5601
+lib/setup_opensearch.sh --role dr     --url https://dr:9200 --cacert ca.pem --leader-seeds dc-0:9300,dc-1:9300
+lib/setup_opensearch.sh --role status --url https://dr:9200 --cacert ca.pem      # exit 2 when degraded
+lib/setup_opensearch.sh --role dr-promote --url https://dr:9200 --cacert ca.pem --confirm   # failover
+```
+
+## Development
+
+```bash
+make lint        # shellcheck + yamllint
+make validate    # kubeconform on every kustomization
+make test        # unit, PKI, supply-chain and architecture-conformance tests
+make e2e         # sudo: full kind/Podman E2E (≈8–10 GB RAM)
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Changes are tracked in [CHANGELOG.md](CHANGELOG.md).
+
+## Licensing
+
+The build suite in this repository is licensed under the [GNU AGPL v3](LICENSE). Packages it produces
+are derivative works of Wazuh and remain under Wazuh's license (GPLv2). See [NOTICE](NOTICE).
+"Wazuh" is a trademark of Wazuh, Inc.; DefSIEM is not affiliated with or endorsed by Wazuh, Inc.

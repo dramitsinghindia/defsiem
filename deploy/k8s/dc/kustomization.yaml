@@ -1,0 +1,15 @@
+# Base for the DC OpenSearch site. Apply with: kubectl apply -k deploy/k8s/dc
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: defsiem-dc
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: defsiem
+      defsiem.io/site: dc
+    includeSelectors: false
+resources:
+  - 10-opensearch-config.yaml
+  - 20-opensearch-services.yaml
+  - 30-opensearch-statefulset.yaml
+  - 40-dashboards.yaml
+  - 50-opensearch-policy.yaml
