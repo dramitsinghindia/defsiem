@@ -29,6 +29,13 @@ outputs: {file: {enabled: true, alerts_path: '$data/alerts.json', write_events: 
 "@ | Set-Content -Encoding utf8 -Path $cfg
 
 function Show-Diagnostics {
+    try {
+        $n4625 = @(Get-WinEvent -FilterHashtable @{ LogName = "Security"; Id = 4625 } -MaxEvents 50 -ErrorAction SilentlyContinue).Count
+        $n7045 = @(Get-WinEvent -FilterHashtable @{ LogName = "System"; Id = 7045 } -MaxEvents 50 -ErrorAction SilentlyContinue).Count
+        $agents = (& python -m defsiem server agents -c $cfg --json 2>$null) -join " "
+        $alerts = (& python -m defsiem server alerts -c $cfg --limit 30 2>$null) -join "%0A"
+        Write-Host "::error title=state::4625 in Security log: $n4625, 7045 in System log: $n7045%0Aagents: $agents%0Aalerts:%0A$alerts"
+    } catch { Write-Host "::error title=state::diagnostics failed: $_" }
     foreach ($f in @("$work\server.err", "$env:ProgramData\DefSIEM\agent\agent.log")) {
         if (Test-Path $f) {
             $tail = (Get-Content $f -Tail 40) -join "%0A"
@@ -106,6 +113,7 @@ try {
     Write-Host "Windows E2E passed."
 }
 catch {
+    Write-Host "::error title=E2E failure::$($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
     Show-Diagnostics
     throw
 }
