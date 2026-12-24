@@ -1,5 +1,5 @@
 # Release pipeline (version tags or manual): test -> wheel + air-gap installers +
-# OCI image -> SBOM / vulnerability gate -> signatures + SLSA provenance ->
+# Windows agent package + OCI image -> SBOM / vulnerability gate -> signatures + SLSA provenance ->
 # kind/Podman geo-HA E2E -> GitHub Release.
 name: Release
 
@@ -49,9 +49,33 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  windows:
+    name: Windows agent package
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install and test
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[test]"
+          python -m pytest -o addopts="" -q
+      - name: Build
+        run: ./packaging/windows/build.ps1 -OutDir output/windows
+      - name: E2E
+        run: ./tests/windows/e2e.ps1 -Package (Get-ChildItem output/windows/*.zip).FullName
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-agent
+          path: output/windows/*.zip
+          if-no-files-found: error
+
   sign:
     name: Checksums, signatures, provenance
-    needs: build
+    needs: [build, windows]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -59,6 +83,10 @@ jobs:
         with:
           name: build-output
           path: output/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-agent
+          path: output/windows/
       - name: Import release signing key
         env:
           GPG_PRIVATE_KEY: ${{ secrets.DEFSIEM_GPG_PRIVATE_KEY }}
@@ -125,7 +153,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mapfile -t files < <(find output -maxdepth 2 -type f \( -name '*.whl' -o -name 'defsiem-*.tar.gz' \
+          mapfile -t files < <(find output -maxdepth 2 -type f \( -name '*.whl' -o -name 'defsiem-*.tar.gz' -o -name 'defsiem-agent-*.zip' \
                                  -o -name '*.oci.tar' -o -name '*.asc' -o -name 'SHA256SUMS' -o -name '*.spdx.json' \
                                  -o -name 'slsa-provenance.json' \))
           gh release create "${GITHUB_REF_NAME}" "${files[@]}" --repo "${GITHUB_REPOSITORY}" \

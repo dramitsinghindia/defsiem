@@ -83,6 +83,18 @@ AGENT_DEFAULTS: Config = {
         "journald": {"enabled": False, "units": []},
         "fim": {"enabled": False, "paths": [], "interval_seconds": 300},
         "inventory": {"enabled": True, "interval_seconds": 3600},
+        "windows_eventlog": {
+            "enabled": False,
+            "start": "end",           # "end": only new events; "beginning": backfill existing ones
+            "interval_seconds": 2,
+            "channels": [
+                {"name": "Security"},
+                {"name": "System"},
+                {"name": "Microsoft-Windows-PowerShell/Operational", "event_ids": [4104]},
+                {"name": "Microsoft-Windows-Sysmon/Operational"},
+                {"name": "Microsoft-Windows-Windows Defender/Operational", "event_ids": [1116, 1117, 5001]},
+            ],
+        },
     },
     "batch": {"max_events": 500, "flush_seconds": 2.0},
     "spool": {"max_events": 1000000},
@@ -116,8 +128,23 @@ def load_server_config(path: Optional[str] = None, overrides: Optional[Config] =
     return cfg
 
 
+def windows_program_data() -> Path:
+    return Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "DefSIEM"
+
+
+def _platform_agent_defaults() -> Config:
+    cfg = copy.deepcopy(AGENT_DEFAULTS)
+    if os.name == "nt":
+        base = windows_program_data()
+        cfg["state_dir"] = str(base / "agent")
+        cfg["ca_cert"] = str(base / "ca.pem")
+        cfg["collect"]["windows_eventlog"]["enabled"] = True
+        cfg["collect"]["inventory"]["enabled"] = True
+    return cfg
+
+
 def load_agent_config(path: Optional[str] = None, overrides: Optional[Config] = None) -> Config:
-    cfg = merge(copy.deepcopy(AGENT_DEFAULTS), _load_yaml(path))
+    cfg = merge(_platform_agent_defaults(), _load_yaml(path))
     if overrides:
         cfg = merge(cfg, overrides)
     cfg["name"] = cfg["name"] or socket.gethostname()

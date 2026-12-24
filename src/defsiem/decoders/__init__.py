@@ -1,6 +1,6 @@
 """Decoder pipeline: raw line + context -> normalised DefSIEM event.
 
-Order: JSON lines -> web access log -> syslog header -> program decoder
+Order: Windows event XML -> JSON lines -> web access log -> syslog header -> program decoder
 (sshd, sudo, accounts, netfilter...) -> generic key=value (firewalls, appliances).
 Pre-structured agent events (FIM, inventory) pass through untouched.
 """
@@ -13,7 +13,7 @@ from urllib.parse import unquote_plus
 from typing import Any, Dict, Optional
 
 from ..schema import Event, iso_ts, new_id, set_field
-from . import linux, syslog
+from . import linux, syslog, windows
 
 _WEB = re.compile(
     r'^(?P<ip>[0-9a-fA-F:.]+) \S+ (?P<user>\S+) \[(?P<ts>[^\]]+)\] '
@@ -91,6 +91,10 @@ def decode(raw: str, context: Optional[Dict[str, Any]] = None) -> Event:
         if key in ctx:
             ev[key] = dict(ctx[key])
     fmt = ctx.get("format", "auto")
+
+    if fmt == "windows_xml" or (fmt == "auto" and line.startswith("<Event")):
+        if windows.decode(line, ev):
+            return ev
 
     if fmt == "json" or (fmt == "auto" and line.startswith("{")):
         try:

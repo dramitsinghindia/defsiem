@@ -1,3 +1,5 @@
+import os
+
 from cryptography import x509
 from cryptography.x509.oid import ExtendedKeyUsageOID
 
@@ -25,4 +27,5 @@ def test_server_cert_is_not_an_agent_identity(tmp_path):
     assert pki.agent_id_from_cert(cert) is None
     sans = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
     assert "defsiem-server" in sans.get_values_for_type(x509.DNSName)
-    assert (tmp_path / "ca-key.pem").stat().st_mode & 0o777 == 0o600
+    if os.name != "nt":  # POSIX permission bits; Windows relies on the ProgramData ACL set by install.ps1
+        assert (tmp_path / "ca-key.pem").stat().st_mode & 0o777 == 0o600

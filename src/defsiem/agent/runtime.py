@@ -10,6 +10,8 @@ import platform
 import signal
 import socket
 import ssl
+import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -90,13 +92,25 @@ class Agent:
         self.journald = Journald(self.spool, col["journald"].get("units")) if col["journald"].get("enabled") else None
         fim = col["fim"]
         self.fim = FileIntegrity(self.spool, fim["paths"], socket.gethostname()) if fim.get("enabled") else None
+        self.winevt = None
+        wcfg = col.get("windows_eventlog", {})
+        if wcfg.get("enabled"):
+            if sys.platform == "win32":
+                from .windows_eventlog import WindowsEventLog
+                self.winevt = WindowsEventLog(self.spool, wcfg.get("channels", []), wcfg.get("start", "end"))
+            else:
+                log.warning("collect.windows_eventlog is enabled but this is not Windows; ignoring")
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
 
     # -------------------------------------------------------------- collect
     async def _collect_loop(self, name: str, fn, interval: float) -> None:
         while not self._stop.is_set():
             try:
                 records = await asyncio.to_thread(fn)
-                if records:
+                if isinstance(records, int):        # collector spooled directly (bookmark safety)
+                    if records:
+                        self._wake.set()
+                elif records:
                     await asyncio.to_thread(self.spool.push, records)
                     self._wake.set()
             except Exception:
@@ -201,9 +215,16 @@ class Agent:
     # ------------------------------------------------------------------- run
     async def run(self, install_signals: bool = True) -> None:
         loop = asyncio.get_running_loop()
+        self._loop = loop
         if install_signals:
             for sig in (signal.SIGTERM, signal.SIGINT):
-                loop.add_signal_handler(sig, self._stop.set)
+                try:
+                    loop.add_signal_handler(sig, self._stop.set)
+                except (NotImplementedError, RuntimeError):  # Windows event loops
+                    if threading.current_thread() is threading.main_thread():
+                        signal.signal(sig, lambda *_: loop.call_soon_threadsafe(self._stop.set))
+            if hasattr(signal, "SIGBREAK") and threading.current_thread() is threading.main_thread():
+                signal.signal(signal.SIGBREAK, lambda *_: loop.call_soon_threadsafe(self._stop.set))
         self.spool.push([lifecycle_event("agent_started", agent={"version": __version__})])
         col = self.cfg["collect"]
         tasks = [loop.create_task(self._transport_loop())]
@@ -214,11 +235,15 @@ class Agent:
         if self.fim:
             tasks.append(loop.create_task(self._collect_loop("fim", self.fim.poll,
                                                              float(col["fim"]["interval_seconds"]))))
+        if self.winevt:
+            tasks.append(loop.create_task(self._collect_loop(
+                "windows_eventlog", self.winevt.poll, float(col["windows_eventlog"].get("interval_seconds", 2)))))
         if col["inventory"].get("enabled"):
             tasks.append(loop.create_task(self._collect_loop("inventory", lambda: [inventory_event(self.cfg["name"])],
                                                              float(col["inventory"]["interval_seconds"]))))
-        log.info("DefSIEM agent %s started (%d file(s), journald=%s, fim=%s)", __version__, len(self.tails),
-                 bool(self.journald), bool(self.fim))
+        log.info("DefSIEM agent %s started (%d file(s), journald=%s, fim=%s, windows_eventlog=%s)", __version__,
+                 len(self.tails), bool(self.journald), bool(self.fim),
+                 [c.name for c in self.winevt.channels] if self.winevt else False)
         await self._stop.wait()
         # Report shutdown, then give the transport a moment to deliver it.
         self.spool.push([lifecycle_event("agent_stopped")])
@@ -234,4 +259,14 @@ class Agent:
         self.spool.close()
 
     def stop(self) -> None:
+        """Request shutdown; safe to call from any thread (e.g. the Windows SCM handler)."""
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is not loop:
+                loop.call_soon_threadsafe(self._stop.set)
+                return
         self._stop.set()

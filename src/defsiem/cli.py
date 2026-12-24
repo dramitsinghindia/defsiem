@@ -85,6 +85,18 @@ def cmd_agents(a) -> int:
     return 0
 
 
+def cmd_alerts(a) -> int:
+    srv = _server(a)
+    total, rows = srv.store.list_alerts(status=a.status, severity=a.severity, rule_id=a.rule, q=a.q, limit=a.limit)
+    if a.json:
+        print(json.dumps({"total": total, "items": rows}, indent=2))
+    else:
+        for r in rows:
+            print(f"{r['ts']}  {r['severity']:<8} {r['rule_id']:<12} {r['status']:<12} {r['summary']}")
+        print(f"{total} alert(s)", file=sys.stderr)
+    return 0
+
+
 def cmd_revoke(a) -> int:
     srv = _server(a)
     if not srv.revoke_agent(a.agent_id, "cli"):
@@ -114,6 +126,38 @@ def cmd_agent_enroll(a) -> int:
     token = _secret("DEFSIEM_ENROLLMENT_TOKEN", a.token_file, "Enrollment token: ")
     print(asyncio.run(enroll(cfg, token)))
     return 0
+
+
+def cmd_agent_service_run(a) -> int:
+    """Entry point used by the Windows Service Control Manager."""
+    if sys.platform != "win32":
+        print("service-run is only available on Windows", file=sys.stderr)
+        return 2
+    import logging.handlers
+    from pathlib import Path
+
+    from .agent.runtime import Agent, enroll, is_enrolled
+    from .agent.winservice import run_as_service
+    from .config import load_agent_config
+    cfg = load_agent_config(a.config)
+    log_dir = Path(cfg["state_dir"])
+    log_dir.mkdir(parents=True, exist_ok=True)
+    handler = logging.handlers.RotatingFileHandler(log_dir / "agent.log", maxBytes=10 * 1024 * 1024, backupCount=5,
+                                                   encoding="utf-8")
+    handler.setFormatter(_JsonFormatter())
+    logging.basicConfig(level=logging.getLogger().level or logging.INFO, handlers=[handler], force=True)
+
+    def make_agent():
+        if not is_enrolled(cfg):
+            token_file = a.token_file or str(Path(cfg["state_dir"]).parent / "enrollment.token")
+            with open(token_file, encoding="utf-8") as fh:
+                asyncio.run(enroll(cfg, fh.read().strip()))
+            try:  # one-time secret: remove it once used
+                os.remove(token_file)
+            except OSError:
+                pass
+        return Agent(cfg)
+    return run_as_service(make_agent)
 
 
 def cmd_agent_run(a) -> int:
@@ -248,13 +292,20 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--description", default="cli")
     sp = scmd("agents", cmd_agents, "list enrolled agents")
     sp.add_argument("--json", action="store_true")
+    sp = scmd("alerts", cmd_alerts, "list alerts")
+    sp.add_argument("--rule")
+    sp.add_argument("--status")
+    sp.add_argument("--severity")
+    sp.add_argument("-q")
+    sp.add_argument("--limit", type=int, default=50)
+    sp.add_argument("--json", action="store_true")
     sp = scmd("revoke", cmd_revoke, "revoke an agent")
     sp.add_argument("agent_id")
     sp = scmd("import-bundle", cmd_bundle_import, "verify and apply an offline bundle")
     sp.add_argument("bundle")
 
     ag = sub.add_parser("agent", help="run the endpoint agent").add_subparsers(dest="sub", required=True)
-    for name, fn in (("enroll", cmd_agent_enroll), ("run", cmd_agent_run)):
+    for name, fn in (("enroll", cmd_agent_enroll), ("run", cmd_agent_run), ("service-run", cmd_agent_service_run)):
         sp = ag.add_parser(name)
         sp.add_argument("--config", "-c", default=os.environ.get("DEFSIEM_AGENT_CONFIG", "/etc/defsiem/agent.yml"))
         sp.add_argument("--token-file")

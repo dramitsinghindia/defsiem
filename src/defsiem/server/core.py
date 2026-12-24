@@ -451,7 +451,10 @@ class DefSIEMServer:
         loop = asyncio.get_running_loop()
         assert self._stop is not None
         for sig in (signal.SIGTERM, signal.SIGINT):
-            loop.add_signal_handler(sig, self._stop.set)
+            try:
+                loop.add_signal_handler(sig, self._stop.set)
+            except (NotImplementedError, RuntimeError):  # Windows event loops
+                signal.signal(sig, lambda *_: loop.call_soon_threadsafe(self._stop.set))
         api_task = loop.create_task(api.serve())
         log.info("DefSIEM server %s (site=%s) ready; API on https://%s:%d", __version__, self.cfg["site"], host, port)
         await self._stop.wait()

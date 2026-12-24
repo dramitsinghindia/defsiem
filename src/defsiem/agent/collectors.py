@@ -246,20 +246,36 @@ def _ips() -> List[str]:
     return sorted(i for i in ips if not i.startswith("127.") and i != "::1")
 
 
-def inventory_event(name: str) -> Record:
-    osr = _os_release()
-    mem = 0
+def _total_memory() -> int:
+    if os.name == "nt":
+        import ctypes
+
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+        st = MEMORYSTATUSEX()
+        st.dwLength = ctypes.sizeof(st)
+        return int(st.ullTotalPhys) if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)) else 0
     try:
         with open("/proc/meminfo", encoding="utf-8") as fh:
-            mem = int(fh.readline().split()[1]) * 1024
+            return int(fh.readline().split()[1]) * 1024
     except (OSError, ValueError, IndexError):
-        pass
+        return 0
+
+
+def inventory_event(name: str) -> Record:
+    osr = _os_release()
+    mem = _total_memory()
     ips = _ips()
     return {"event": {"@timestamp": iso_ts(), "event": {
         "module": "inventory", "dataset": "inventory.host", "kind": "state", "category": "host",
         "action": "snapshot", "original": f"inventory snapshot of {name}"},
         "host": {"hostname": socket.gethostname(), "ip": ips[0] if ips else None, "ips": ips,
                  "architecture": platform.machine(), "cpu": {"count": os.cpu_count()}, "memory": {"total": mem},
-                 "os": {"name": osr.get("NAME", platform.system()), "version": osr.get("VERSION_ID", ""),
+                 "os": {"name": osr.get("NAME", platform.system()),
+                        "version": osr.get("VERSION_ID", platform.version() if os.name == "nt" else ""),
                         "full": osr.get("PRETTY_NAME", platform.platform()), "kernel": platform.release()}},
         "agent": {"version": __version__, "name": name}}}

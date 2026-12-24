@@ -1,0 +1,322 @@
+# DefSIEM built-in rules: Windows (Security, System, Sysmon, PowerShell, Defender)
+# ---------------------------------------------------------------- authentication
+- id: DS-WIN-1001
+  name: Windows logon failure
+  description: A Windows logon attempt failed (event 4625).
+  level: 5
+  groups: [windows, authentication, authentication_failed]
+  mitre: {tactics: [TA0006], techniques: [T1110]}
+  summary: "Windows logon failure for {user.domain}\\{user.name} on {host.hostname} from {source.ip} ({winlog.logon.failure.reason})"
+  match:
+    all:
+      - {field: event.module, equals: windows}
+      - {field: event.action, equals: logon_failed}
+
+- id: DS-WIN-1002
+  name: Windows brute force
+  description: Ten or more failed Windows logons from one source within two minutes.
+  level: 10
+  groups: [windows, authentication, brute_force]
+  mitre: {tactics: [TA0006], techniques: [T1110.001]}
+  summary: "Windows brute force against {host.hostname} from {source.ip}"
+  match:
+    all:
+      - {field: event.module, equals: windows}
+      - {field: event.action, in: [logon_failed, kerberos_preauth_failed]}
+  threshold: {count: 10, within: 2m, group_by: [host.hostname, source.ip], suppress: 10m}
+
+- id: DS-WIN-1003
+  name: Windows password spraying
+  description: One source failed to log on as ten or more different accounts within five minutes.
+  level: 11
+  groups: [windows, authentication, password_spraying]
+  mitre: {tactics: [TA0006], techniques: [T1110.003]}
+  summary: "Password spraying from {source.ip}"
+  match:
+    all:
+      - {field: event.module, equals: windows}
+      - {field: event.action, in: [logon_failed, kerberos_preauth_failed, credential_validation]}
+      - {field: event.outcome, equals: failure}
+      - {field: user.name, exists: true}
+  threshold: {count: 10, within: 5m, group_by: [source.ip], distinct: user.name, suppress: 15m}
+
+- id: DS-WIN-1004
+  name: Windows logon succeeded after repeated failures
+  description: A source failed five or more times and then logged on successfully.
+  level: 13
+  groups: [windows, authentication, compromise]
+  mitre: {tactics: [TA0006, TA0001], techniques: [T1110, T1078]}
+  summary: "{user.domain}\\{user.name} logged on to {host.hostname} from {source.ip} after brute force"
+  sequence:
+    within: 15m
+    by: [source.ip]
+    steps:
+      - count: 5
+        match:
+          all:
+            - {field: event.module, equals: windows}
+            - {field: event.action, equals: logon_failed}
+      - match:
+          all:
+            - {field: event.module, equals: windows}
+            - {field: event.action, equals: logged_in}
+
+- id: DS-WIN-1005
+  name: Account locked out
+  description: A Windows account was locked out after repeated bad passwords (event 4740).
+  level: 7
+  groups: [windows, authentication, lockout]
+  mitre: {tactics: [TA0006], techniques: [T1110]}
+  summary: "Account {user.target.name} locked out (caller {source.domain})"
+  match:
+    all:
+      - {field: event.module, equals: windows}
+      - {field: event.action, equals: account_locked}
+
+- id: DS-WIN-1006
+  name: RDP logon from outside the closed network
+  description: A Remote Desktop logon came from an address outside private ranges.
+  level: 12
+  groups: [windows, authentication, boundary, rdp]
+  mitre: {tactics: [TA0001, TA0008], techniques: [T1133, T1021.001]}
+  summary: "RDP logon as {user.name} on {host.hostname} from {source.ip}"
+  match:
+    all:
+      - {field: event.module, equals: windows}
+      - {field: event.action, equals: logged_in}
+      - {field: winlog.logon.type, equals: remote_interactive}
+      - {field: source.ip, exists: true}
+      - not:
+          field: source.ip
+          cidr: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8, "fc00::/7", "fe80::/10", "::1/128"]
+
+- id: DS-WIN-1007
+  name: Kerberoasting (RC4 service tickets)
+  description: >-
+    One account requested RC4-encrypted service tickets for five or more services within five
+    minutes - the signature of offline password cracking of service accounts.
+  level: 12
+  groups: [windows, kerberos, credential_access]
+  mitre: {tactics: [TA0006], techniques: [T1558.003]}
+  summary: "Possible Kerberoasting by {user.name} from {source.ip}"
+  match:
+    all:
+      - {field: event.action, equals: kerberos_service_ticket_requested}
+      - {field: winlog.kerberos.ticket_encryption_type, in: ["0x17", "0x18"]}
+      - not: {field: service.name, endswith: "$"}
+  threshold: {count: 5, within: 5m, group_by: [user.name], distinct: service.name, suppress: 30m}
+
+# -------------------------------------------------------------- account management
+- id: DS-WIN-2001
+  name: Account added to a privileged Windows group
+  description: An account was added to a group that grants administrative or remote access.
+  level: 12
+  groups: [windows, iam, privilege_escalation, persistence]
+  mitre: {tactics: [TA0003, TA0004], techniques: [T1098]}
+  summary: "{user.target.name} added to '{group.name}' by {user.name}"
+  match:
+    all:
+      - {field: event.module, equals: windows}
+      - {field: event.action, equals: group_member_added}
+      - field: group.name
+        nocase: true
+        in: [Administrators, Domain Admins, Enterprise Admins, Schema Admins, Backup Operators,
+             Account Operators, Server Operators, Print Operators, Remote Desktop Users, DnsAdmins,
+             Group Policy Creator Owners, Hyper-V Administrators, Remote Management Users]
+
+- id: DS-WIN-2002
+  name: Windows account created
+  description: A local or domain user account was created (event 4720).
+  level: 8
+  groups: [windows, iam, persistence]
+  mitre: {tactics: [TA0003], techniques: [T1136]}
+  summary: "Account {user.target.domain}\\{user.target.name} created by {user.name}"
+  match:
+    all:
+      - {field: event.module, equals: windows}
+      - {field: event.action, equals: user_created}
+
+- id: DS-WIN-2003
+  name: Windows account deleted
+  description: A user account was deleted (event 4726).
+  level: 6
+  groups: [windows, iam, impact]
+  mitre: {tactics: [TA0040], techniques: [T1531]}
+  summary: "Account {user.target.name} deleted by {user.name}"
+  match:
+    all:
+      - {field: event.module, equals: windows}
+      - {field: event.action, equals: user_deleted}
+
+- id: DS-WIN-2004
+  name: Password reset by another account
+  description: An account's password was reset by a different account (event 4724).
+  level: 6
+  groups: [windows, iam]
+  mitre: {tactics: [TA0003], techniques: [T1098]}
+  summary: "{user.name} reset the password of {user.target.name}"
+  match:
+    all:
+      - {field: event.module, equals: windows}
+      - {field: event.action, equals: password_reset}
+
+# ---------------------------------------------------------------- defense evasion
+- id: DS-WIN-3001
+  name: Windows event log cleared
+  description: The Security log (1102) or another event log (System 104) was cleared.
+  level: 13
+  groups: [windows, defense_evasion]
+  mitre: {tactics: [TA0005], techniques: [T1070.001]}
+  summary: "{winlog.cleared_channel} log cleared on {host.hostname} by {user.name}"
+  match:
+    all:
+      - {field: event.module, equals: windows}
+      - {field: event.action, equals: log_cleared}
+
+- id: DS-WIN-3002
+  name: Audit policy changed
+  description: The system audit policy was modified (event 4719).
+  level: 10
+  groups: [windows, defense_evasion]
+  mitre: {tactics: [TA0005], techniques: [T1562.002]}
+  summary: "Audit policy changed on {host.hostname} by {user.name}"
+  match:
+    all:
+      - {field: event.module, equals: windows}
+      - {field: event.action, equals: audit_policy_changed}
+
+- id: DS-WIN-3003
+  name: Defender real-time protection disabled
+  description: Microsoft Defender real-time protection was turned off (event 5001).
+  level: 12
+  groups: [windows, defense_evasion, defender]
+  mitre: {tactics: [TA0005], techniques: [T1562.001]}
+  summary: "Defender real-time protection disabled on {host.hostname}"
+  match: {field: event.action, equals: realtime_protection_disabled}
+
+# ------------------------------------------------------------------ persistence
+- id: DS-WIN-4001
+  name: Windows service installed
+  description: A new service was installed (System 7045 / Security 4697).
+  level: 8
+  groups: [windows, persistence]
+  mitre: {tactics: [TA0003, TA0004], techniques: [T1543.003]}
+  summary: "Service '{service.name}' installed on {host.hostname}: {service.file}"
+  match:
+    all:
+      - {field: event.module, equals: windows}
+      - {field: event.action, equals: service_installed}
+
+- id: DS-WIN-4002
+  name: Scheduled task created
+  description: A scheduled task was registered (event 4698).
+  level: 8
+  groups: [windows, persistence, execution]
+  mitre: {tactics: [TA0003, TA0002], techniques: [T1053.005]}
+  summary: "Scheduled task {winlog.task_name} created on {host.hostname} by {user.name}"
+  match:
+    all:
+      - {field: event.module, equals: windows}
+      - {field: event.action, equals: scheduled_task_created}
+
+- id: DS-WIN-4003
+  name: Service installed from a suspicious location or with a shell command
+  description: Service binary path points at user-writable locations or runs a command interpreter.
+  level: 12
+  groups: [windows, persistence, lateral_movement]
+  mitre: {tactics: [TA0003, TA0008], techniques: [T1543.003, T1569.002]}
+  summary: "Suspicious service '{service.name}': {service.file}"
+  match:
+    all:
+      - {field: event.action, equals: service_installed}
+      - field: service.file
+        nocase: true
+        regex: ['\\(temp|appdata|users\\public|programdata|perflogs)\\', 'cmd(\.exe)?\s+/c', 'powershell', '\\\\[^\\]+\\(admin|c|ipc)\$']
+
+# --------------------------------------------------------- execution (4688 / Sysmon 1 / 4104)
+- id: DS-WIN-5001
+  name: Suspicious PowerShell
+  description: PowerShell with encoded commands, download cradles, hidden windows or AMSI bypass patterns.
+  level: 11
+  groups: [windows, execution, powershell]
+  mitre: {tactics: [TA0002, TA0005], techniques: [T1059.001, T1027]}
+  summary: "Suspicious PowerShell on {host.hostname} by {user.name}"
+  suppress: 5m
+  suppress_by: [host.hostname, process.command_line, powershell.script_block_id]
+  match:
+    any:
+      - all:
+          - {field: process.name, nocase: true, in: [powershell.exe, pwsh.exe]}
+          - field: process.command_line
+            nocase: true
+            regex: ['\s-(e|en|enc|enco|encod|encode|encodedcommand)\s+[A-Za-z0-9+/=]{20,}',
+                    'downloadstring|downloadfile|invoke-webrequest|\biwr\b|net\.webclient',
+                    '\biex\b|invoke-expression', '-w(indowstyle)?\s+hidden', '-nop(rofile)?\s.*-(e|enc|c)\s', 'frombase64string']
+      - field: powershell.script_block_text
+        nocase: true
+        regex: ['amsiutils|amsiinitfailed', 'system\.management\.automation\.amsi', 'invoke-mimikatz|invoke-kerberoast|invoke-shellcode',
+                'net\.webclient\)\.download(string|file)', 'virtualalloc.*createthread', '\[system\.convert\]::frombase64string\(.{200,}']
+
+- id: DS-WIN-5002
+  name: Credential dumping tooling
+  description: Command line matching LSASS dumping, SAM/NTDS extraction or Mimikatz usage.
+  level: 14
+  groups: [windows, credential_access]
+  mitre: {tactics: [TA0006], techniques: [T1003.001, T1003.002, T1003.003]}
+  summary: "Credential dumping on {host.hostname}: {process.command_line}"
+  match:
+    field: process.command_line
+    nocase: true
+    regex: ['sekurlsa::|lsadump::|kerberos::|mimikatz', 'comsvcs(\.dll)?[, ]+#?24|comsvcs(\.dll)?,\s*minidump',
+            'procdump.*\s-ma\s.*lsass', 'reg(\.exe)?\s+save\s+hklm\\(sam|security|system)',
+            'ntdsutil.*(ifm|create full)', 'vssadmin.*create shadow.*|copy .*\\windows\\ntds\\ntds\.dit']
+
+- id: DS-WIN-5003
+  name: Office application spawned a shell or script host
+  description: Word, Excel, PowerPoint or Outlook started a command interpreter - typical of malicious macros.
+  level: 12
+  groups: [windows, execution, initial_access]
+  mitre: {tactics: [TA0001, TA0002], techniques: [T1566.001, T1204.002]}
+  summary: "{process.parent.name} spawned {process.name} on {host.hostname}"
+  match:
+    all:
+      - {field: process.parent.name, nocase: true, in: [winword.exe, excel.exe, powerpnt.exe, outlook.exe, msaccess.exe, mspub.exe, visio.exe]}
+      - field: process.name
+        nocase: true
+        in: [cmd.exe, powershell.exe, pwsh.exe, wscript.exe, cscript.exe, mshta.exe, rundll32.exe, regsvr32.exe, certutil.exe, bitsadmin.exe, schtasks.exe]
+
+- id: DS-WIN-5004
+  name: Living-off-the-land binary used to download or execute
+  description: certutil, bitsadmin, mshta, regsvr32 or rundll32 used to fetch or run remote content.
+  level: 11
+  groups: [windows, execution, defense_evasion]
+  mitre: {tactics: [TA0005, TA0011], techniques: [T1218, T1105]}
+  summary: "LOLBin abuse on {host.hostname}: {process.command_line}"
+  match:
+    field: process.command_line
+    nocase: true
+    regex: ['certutil(\.exe)?.*(-urlcache|-decode|-verifyctl)', 'bitsadmin(\.exe)?.*/transfer', 'mshta(\.exe)?\s+(https?|javascript|vbscript):',
+            'regsvr32(\.exe)?.*/i:\s*https?', 'rundll32(\.exe)?.*javascript:', 'msiexec(\.exe)?.*/q.*https?://']
+
+- id: DS-WIN-5005
+  name: Backup and shadow copy destruction
+  description: Deleting shadow copies, backup catalogs or recovery options - a precursor to ransomware encryption.
+  level: 14
+  groups: [windows, impact, ransomware]
+  mitre: {tactics: [TA0040], techniques: [T1490]}
+  summary: "Recovery inhibition on {host.hostname}: {process.command_line}"
+  match:
+    field: process.command_line
+    nocase: true
+    regex: ['vssadmin(\.exe)?.*delete\s+shadows', 'wmic(\.exe)?.*shadowcopy\s+delete', 'wbadmin(\.exe)?.*delete\s+(catalog|systemstatebackup)',
+            'bcdedit(\.exe)?.*recoveryenabled\s+no', 'bcdedit(\.exe)?.*bootstatuspolicy\s+ignoreallfailures', 'get-wmiobject\s+win32_shadowcopy.*delete']
+
+# -------------------------------------------------------------------- malware
+- id: DS-WIN-6001
+  name: Malware detected by Microsoft Defender
+  description: Defender detected malware or potentially unwanted software (event 1116).
+  level: 13
+  groups: [windows, malware, defender]
+  mitre: {tactics: [TA0002], techniques: [T1204]}
+  summary: "Defender detected {threat.name} at {file.path} on {host.hostname}"
+  match: {field: event.action, equals: malware_detected}
