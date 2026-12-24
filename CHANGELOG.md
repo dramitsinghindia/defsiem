@@ -35,6 +35,18 @@ All notable changes to this project are documented here. The format follows
 - Revocation performed out-of-band (CLI) is now enforced on a live agent session at its next batch.
 - Artifact collection for signing aborted under `set -e` when an artifact directory was absent.
 - Alert summaries render missing fields as `-` instead of `?`.
+- Server and agent crashed in Kubernetes trying to `chmod` volume mount points they do not own.
+- Secrets read from environment variables are whitespace-stripped (a trailing newline from a
+  file-based Kubernetes Secret made the bootstrap enrollment token never match).
+- `podman build` was passed an unsupported `--network bridge` flag (image build failed in release).
+- Release pipeline: current Syft/Grype (the old pins could no longer fetch the vulnerability DB);
+  the gate fails on fixable critical vulnerabilities and publishes the full reports; image picks up
+  OS security updates.
+
+### CI
+- Container image build and the full kind/Podman geo-HA E2E (DC + DR OpenSearch, CCR, ISM,
+  Dashboards, DefSIEM server + agent) now run on feature branches, each publishing a verification
+  summary; release candidates (`vX.Y.Z-rc.N`) publish as GitHub pre-releases.
 
 
 ## [1.0.0] - 2026-12-24
