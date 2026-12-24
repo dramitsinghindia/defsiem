@@ -1,0 +1,37 @@
+# DefSIEM built-in rules: account and group management
+- id: DS-IAM-3001
+  name: Local user account created
+  description: A new local account was created.
+  level: 8
+  groups: [iam, persistence, account_created]
+  mitre: {tactics: [TA0003], techniques: [T1136.001]}
+  summary: "Local user '{user.target.name}' created on {host.hostname}"
+  match:
+    all:
+      - {field: event.module, equals: accounts}
+      - {field: event.action, equals: user_created}
+
+- id: DS-IAM-3002
+  name: User added to privileged group
+  description: An account was added to a group that grants administrative rights.
+  level: 12
+  groups: [iam, privilege_escalation, persistence]
+  mitre: {tactics: [TA0003, TA0004], techniques: [T1098]}
+  summary: "'{user.target.name}' added to privileged group '{group.name}' on {host.hostname}"
+  match:
+    all:
+      - {field: event.module, equals: accounts}
+      - {field: event.action, equals: group_member_added}
+      - {field: group.name, in: [wheel, sudo, admin, root, adm, docker, lxd, libvirt, disk, shadow]}
+
+- id: DS-IAM-3003
+  name: Local user account deleted
+  description: A local account was deleted, which can hide activity or disrupt access.
+  level: 6
+  groups: [iam, impact]
+  mitre: {tactics: [TA0040], techniques: [T1531]}
+  summary: "Local user '{user.target.name}' deleted on {host.hostname}"
+  match:
+    all:
+      - {field: event.module, equals: accounts}
+      - {field: event.action, equals: user_deleted}

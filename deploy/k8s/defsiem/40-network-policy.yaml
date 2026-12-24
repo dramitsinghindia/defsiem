@@ -1,0 +1,25 @@
+# Least-privilege ingress for the DefSIEM server: agent channel and enrollment
+# only from inside the cluster's DefSIEM namespaces; console/API and syslog
+# from anywhere that can reach the Service (restrict further per site).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: defsiem-server
+  namespace: defsiem-dc
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: defsiem-server
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchExpressions:
+              - {key: kubernetes.io/metadata.name, operator: In, values: [defsiem-dc, defsiem-dr]}
+      ports:
+        - {port: 1514, protocol: TCP}
+        - {port: 1515, protocol: TCP}
+    - ports:
+        - {port: 8443, protocol: TCP}
+        - {port: 5514, protocol: TCP}
+        - {port: 5514, protocol: UDP}

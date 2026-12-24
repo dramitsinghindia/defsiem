@@ -1,0 +1,140 @@
+"""Configuration loading for the DefSIEM server and agent.
+
+Configuration is YAML merged over built-in defaults. Secrets are never stored
+in the YAML: each secret has an ``*_env`` (environment variable) or
+``*_file`` (file path) indirection.
+"""
+from __future__ import annotations
+
+import copy
+import os
+import socket
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+import yaml
+
+from .schema import merge
+
+Config = Dict[str, Any]
+
+SERVER_DEFAULTS: Config = {
+    "site": "dc",
+    "data_dir": "/var/lib/defsiem",
+    "listen": {
+        "agents": "0.0.0.0:1514",
+        "enrollment": "0.0.0.0:1515",
+        "api": "0.0.0.0:8443",
+        "syslog_udp": "0.0.0.0:5514",
+        "syslog_tcp": "0.0.0.0:5514",
+    },
+    "tls": {
+        # Empty paths mean "<data_dir>/pki/<name>"; created on first start.
+        "ca_cert": "",
+        "ca_key": "",
+        "server_cert": "",
+        "server_key": "",
+        "server_sans": ["localhost", "127.0.0.1"],
+        "api_tls": True,
+    },
+    "rules": {"builtin": True, "dirs": []},
+    "intel_dir": "",
+    "outputs": {
+        "file": {
+            "enabled": True,
+            "alerts_path": "/var/defsiem/logs/alerts/alerts.json",
+            "events_path": "/var/defsiem/logs/events/events.json",
+            "write_events": False,
+            "max_bytes": 104857600,
+            "backups": 5,
+        },
+        "opensearch": {
+            "enabled": False,
+            "url": "https://opensearch:9200",
+            "username": "defsiem-ingest",
+            "password_env": "DEFSIEM_OPENSEARCH_PASSWORD",
+            "ca_cert": "",
+            "alerts_prefix": "defsiem-alerts",
+            "events_prefix": "defsiem-events",
+            "ship_events": False,
+            "batch_size": 500,
+            "flush_seconds": 2.0,
+        },
+    },
+    "bundles": {"trust_keys": []},
+    "auth": {"jwt_secret_file": "", "token_ttl_seconds": 28800},
+    "bootstrap": {
+        "admin_password_env": "DEFSIEM_ADMIN_PASSWORD",
+        "enrollment_token_env": "DEFSIEM_ENROLLMENT_TOKEN",
+    },
+    "pipeline": {"queue_size": 50000},
+    "retention": {"alerts_days": 400},
+}
+
+AGENT_DEFAULTS: Config = {
+    "name": "",
+    "server": "defsiem-server:1514",
+    "enrollment": "defsiem-server:1515",
+    "server_name": "",
+    "state_dir": "/var/lib/defsiem-agent",
+    "ca_cert": "/etc/defsiem/ca.pem",
+    "collect": {
+        "files": [],
+        "journald": {"enabled": False, "units": []},
+        "fim": {"enabled": False, "paths": [], "interval_seconds": 300},
+        "inventory": {"enabled": True, "interval_seconds": 3600},
+    },
+    "batch": {"max_events": 500, "flush_seconds": 2.0},
+    "spool": {"max_events": 1000000},
+}
+
+
+def _load_yaml(path: Optional[str]) -> Config:
+    if not path:
+        return {}
+    with open(path, "r", encoding="utf-8") as fh:
+        data = yaml.safe_load(fh) or {}
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: top level must be a mapping")
+    return data
+
+
+def load_server_config(path: Optional[str] = None, overrides: Optional[Config] = None) -> Config:
+    cfg = merge(copy.deepcopy(SERVER_DEFAULTS), _load_yaml(path))
+    if overrides:
+        cfg = merge(cfg, overrides)
+    data = Path(cfg["data_dir"])
+    pki = data / "pki"
+    tls = cfg["tls"]
+    tls["ca_cert"] = tls["ca_cert"] or str(pki / "ca.pem")
+    tls["ca_key"] = tls["ca_key"] or str(pki / "ca-key.pem")
+    tls["server_cert"] = tls["server_cert"] or str(pki / "server.pem")
+    tls["server_key"] = tls["server_key"] or str(pki / "server-key.pem")
+    cfg["intel_dir"] = cfg["intel_dir"] or str(data / "intel")
+    cfg["auth"]["jwt_secret_file"] = cfg["auth"]["jwt_secret_file"] or str(data / "jwt.secret")
+    cfg["rules"]["dirs"] = list(cfg["rules"]["dirs"]) or [str(data / "rules")]
+    return cfg
+
+
+def load_agent_config(path: Optional[str] = None, overrides: Optional[Config] = None) -> Config:
+    cfg = merge(copy.deepcopy(AGENT_DEFAULTS), _load_yaml(path))
+    if overrides:
+        cfg = merge(cfg, overrides)
+    cfg["name"] = cfg["name"] or socket.gethostname()
+    return cfg
+
+
+def split_hostport(value: str, default_port: int = 0) -> tuple:
+    host, sep, port = value.rpartition(":")
+    if not sep:
+        return value, default_port
+    return host.strip("[]") or "0.0.0.0", int(port)
+
+
+def read_secret(env: str = "", file: str = "") -> Optional[str]:
+    if env and os.environ.get(env):
+        return os.environ[env]
+    if file and os.path.exists(file):
+        with open(file, "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    return None

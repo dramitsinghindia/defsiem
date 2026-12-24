@@ -1,9 +1,39 @@
 # DefSIEM Operations Runbook
 
-All commands assume `export OPENSEARCH_PASSWORD=...` and `CA=/path/to/ca.pem`. Secrets are never
+## DefSIEM server and agents
+
+| Task | Command |
+|---|---|
+| Health (for load balancers / probes) | `GET https://<server>:8443/healthz` and `/readyz` |
+| Metrics (Prometheus text) | `GET https://<server>:8443/metrics` (events, alerts per severity, queue depth, rejected agents…) |
+| Platform status | console **Overview**, or `GET /api/v1/status` |
+| Create a console user | `DEFSIEM_NEW_PASSWORD=... defsiem server user-add -c /etc/defsiem/server.yml --username alice --role analyst` |
+| Create agent enrollment tokens | `defsiem server token -c /etc/defsiem/server.yml --uses 50 --ttl-hours 72` (or console **Agents**) |
+| List agents | `defsiem server agents -c /etc/defsiem/server.yml` |
+| Revoke an agent (instantly disconnects it) | `defsiem server revoke <agent-id> -c /etc/defsiem/server.yml` |
+| Import a content bundle | `defsiem server import-bundle -c /etc/defsiem/server.yml bundle.tar.gz` (see [airgap.md](airgap.md)) |
+| Reload local rules | console **Detection**, or `POST /api/v1/rules/reload` |
+| Re-enroll an agent | revoke its old ID, stop it, delete `/var/lib/defsiem-agent/{identity.json,agent.pem,agent-key.pem}`, then enroll again with a new token |
+
+**Backups.** Back up `<data_dir>` (default `/var/lib/defsiem`). It holds `defsiem.db` (alerts, triage
+state, cases, users, audit), `pki/` (the CA key; keep it offline-protected) and `jwt.secret`. SQLite
+runs in WAL mode, so take a consistent copy with
+`sqlite3 /var/lib/defsiem/defsiem.db ".backup /backup/defsiem.db"`.
+
+**Agent outages.** Agents spool up to `spool.max_events` records on disk and deliver them when the
+server returns. `defsiem server agents` shows `last_seen` for each agent. The DS-SYS-8001 rule fires
+when an agent is stopped deliberately.
+
+**Capacity.** One server process handles the agent channel, syslog and the API. Watch
+`defsiem_queue_depth` and `defsiem_agent_backpressure_total`; sustained growth means you need more
+CPU, or the load should be split across sites (one server per site, each with its own `site:`).
+
+## OpenSearch DC/DR platform
+
+All commands below assume `export OPENSEARCH_PASSWORD=...` and `CA=/path/to/ca.pem`. Secrets are never
 passed on the command line.
 
-## Health checks
+### Health checks
 
 ```bash
 lib/setup_opensearch.sh --role status --url https://<dc>:9200 --cacert "$CA"
@@ -27,7 +57,7 @@ monitoring check.
 | `ism ... failed=true` | allocation impossible (no node carries that tier) | `GET _plugins/_ism/explain/<idx>`, fix capacity, then `POST _plugins/_ism/retry/<idx>` |
 | status `yellow` in QA | replicas on single-node tiers | expected with `--hot-replicas 0`; in production use ≥2 nodes per tier |
 
-## Disaster recovery: failover to DR
+### Disaster recovery: failover to DR
 
 Use this when the DC is lost or must be evacuated.
 
@@ -46,17 +76,17 @@ Use this when the DC is lost or must be evacuated.
    DEFSIEM_INGEST_PASSWORD=... lib/setup_opensearch.sh --role dc --url https://<dr>:9200 --cacert "$CA"
    ```
 
-4. **Repoint ingestion.** Set `OPENSEARCH_HOST` in the Manager's Fluent Bit sidecar to the DR
+4. **Repoint ingestion.** Set `OPENSEARCH_HOST` in the server pod's Fluent Bit sidecar to the DR
    Service, then restart the sidecar:
 
    ```bash
-   kubectl -n defsiem-dc set env deploy/defsiem-manager -c fluent-bit \
+   kubectl -n defsiem-dc set env deploy/defsiem-server -c fluent-bit \
      OPENSEARCH_HOST=opensearch-dr.defsiem-dr.svc.cluster.local
    ```
 
 5. Verify with `--role status` and a test search on `defsiem-alerts-*`.
 
-## Failback (DR → rebuilt DC)
+### Failback (DR → rebuilt DC)
 
 CCR cannot reverse an existing follower, so failback means re-seeding:
 
@@ -67,7 +97,7 @@ CCR cannot reverse an existing follower, so failback means re-seeding:
    `--role dc` against DC.
 4. Re-establish the normal direction: wipe the DR indices, then run `--role dr` against DR.
 
-## Certificate rotation
+### Certificate rotation
 
 1. Issue new leaf certificates from the **same Root CA**, with the same DNs and SANs. In QA, see
    `_qa_generate_pki` in `lib/qa_tests.sh`.
@@ -83,7 +113,7 @@ CCR cannot reverse an existing follower, so failback means re-seeding:
 4. Rotating the **Root CA** means a transition bundle: add the new CA to `ca.pem` everywhere first,
    then roll the leaf certificates, then remove the old CA.
 
-## Capacity and tuning
+### Capacity and tuning
 
 * **Heap:** at most 50% of the container memory limit, and below 31g. The production overlay uses 8g
   of 16Gi.
@@ -94,7 +124,7 @@ CCR cannot reverse an existing follower, so failback means re-seeding:
 * **Retention:** change `--hot-age` / `--cold-age` and re-run `--role dc`. The ISM policy update is
   idempotent (uses `if_seq_no`).
 
-## E2E debugging
+### E2E debugging
 
 ```bash
 sudo QA_KEEP_CLUSTER=1 SMOKE_TESTS=1 ./defsiem_build.sh --target smoke

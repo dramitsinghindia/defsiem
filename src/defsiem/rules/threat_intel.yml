@@ -1,0 +1,48 @@
+# DefSIEM built-in rules: offline threat intelligence matches (indicators from signed bundles)
+- id: DS-TI-7001
+  name: Source address matches threat intelligence
+  description: Activity originated from an address on an imported indicator list.
+  level: 12
+  groups: [threat_intel]
+  mitre: {tactics: [TA0001], techniques: [T1190]}
+  summary: "Known-bad source {source.ip}"
+  suppress: 10m
+  suppress_by: [source.ip, host.hostname]
+  match: {field: source.ip, ioc: ip}
+
+- id: DS-TI-7002
+  name: Connection to threat-intelligence address
+  description: A host communicated with an address on an imported indicator list (possible command and control).
+  level: 13
+  groups: [threat_intel, command_and_control]
+  mitre: {tactics: [TA0011], techniques: [T1071]}
+  summary: "Contact with known-bad address {destination.ip}"
+  suppress: 10m
+  suppress_by: [source.ip, destination.ip]
+  match: {field: destination.ip, ioc: ip}
+
+- id: DS-TI-7003
+  name: Domain matches threat intelligence
+  description: A DNS query or URL referenced a domain on an imported indicator list.
+  level: 12
+  groups: [threat_intel, command_and_control]
+  mitre: {tactics: [TA0011], techniques: [T1071.004]}
+  summary: "Known-bad domain referenced"
+  match:
+    any:
+      - {field: dns.question.name, ioc: domain}
+      - {field: url.domain, ioc: domain}
+      - {field: destination.domain, ioc: domain}
+
+- id: DS-TI-7004
+  name: File hash matches threat intelligence
+  description: A file on disk matches a known-malicious hash.
+  level: 14
+  groups: [threat_intel, malware]
+  mitre: {tactics: [TA0002], techniques: [T1204.002]}
+  summary: "Known-malicious file {file.path} on {host.hostname}"
+  match:
+    any:
+      - {field: file.hash.sha256, ioc: hash}
+      - {field: file.hash.sha1, ioc: hash}
+      - {field: file.hash.md5, ioc: hash}

@@ -6,39 +6,48 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-## [6.1.0] - 2026-12-24
+## [1.0.0] - 2026-12-24
+
+DefSIEM becomes an original, self-contained SIEM for closed and air-gapped networks. The previous
+build suite, which packaged third-party upstream source, has been **removed entirely**.
+Version numbering restarts at 1.0.0 for the product.
 
 ### Added
-- `setup_opensearch.sh --role status`: read-only health, CCR and ISM probe (exit 2 when degraded).
-- `setup_opensearch.sh --role dr-promote --confirm`: guarded, documented DR failover.
-- Real artifact signing (`rpmsign`, detached GPG for DEBs, Authenticode via `osslsigncode`),
-  `SHA256SUMS` (+`.asc`), and SLSA v1 provenance with resolved upstream commits.
-- EL10 agent build (`BUILD_AGENT_EL10` was previously ignored).
-- Kustomize bases for `dc`, `dr`, `defsiem` and a production sizing overlay.
-- Hermetic test suite (`tests/run_tests.sh`) and architecture-conformance checks (`tests/test_manifests.py`).
-- CI: shellcheck, yamllint, actionlint-clean workflows, kubeconform, gitleaks, Trivy IaC, all with SHA-pinned actions.
-- Release workflow: build matrix, SBOM/scan, signing, kind/Podman E2E, GitHub Release publication.
-- Governance: SECURITY.md, CONTRIBUTING.md, CODEOWNERS, NOTICE, issue/PR templates, Dependabot, Makefile, pre-commit.
-- Docs: architecture and operations runbook (failover, failback, certificate rotation, tuning).
+- **Agent** (`defsiem agent`): rotation- and truncation-aware file tailing, journald, file integrity
+  monitoring, host inventory, lifecycle events; SQLite spool with at-least-once delivery; mTLS
+  transport with acknowledged batches, back-pressure handling and instant reconnect.
+- **Server** (`defsiem server`): mTLS agent channel (1514), token + CSR enrollment (1515), syslog
+  UDP/TCP (RFC 3164/5424, octet counting), bounded pipeline, NDJSON and OpenSearch outputs,
+  retention, Prometheus metrics.
+- **Decoders**: sshd, PAM, sudo, su, account management, netfilter, web access logs, JSON,
+  key=value appliances; ECS-style normalisation.
+- **Detection engine**: YAML rule language (all/any/not, 14 operators incl. CIDR and IOC),
+  threshold, distinct-count and sequence correlation, per-entity suppression, MITRE ATT&CK mapping.
+- **34 built-in rules** across authentication, privilege, accounts, FIM, network, web, threat intel
+  and platform self-protection.
+- **Threat intelligence** store (IP/CIDR, domain, hash, URL) fed by bundles.
+- **Analyst console** and **REST API** with RBAC, triage workflow, notes, cases, agents, rule
+  tester, user administration, bundle import and audit log - fully offline (strict CSP).
+- **Air-gap tooling**: Ed25519-signed content bundles with replay/rollback protection; offline
+  installers for EL8/EL9/Ubuntu 22.04/24.04 with hardened systemd units; OCI image archive.
+- CLI: `rules validate|test`, `decode`, `bundle keygen|create|verify`, `pki init`, server
+  administration commands.
+- Kubernetes: `defsiem-server` (+ Fluent Bit sidecar shipping alerts and events) and
+  `defsiem-agent` workloads, NetworkPolicy, console NodePort; events indexed as `defsiem-events-*`
+  with ISM and CCR alongside alerts.
+- 47 pytest tests incl. real-TLS end-to-end (enrollment, detection, syslog, revocation, outage
+  spooling); CI on Python 3.9/3.11/3.12.
 
 ### Changed
-- `defsiem_build.sh`: runs from its own directory, validates `--target`, adds `--help`/`--version`,
-  holds a `flock` run lock, and gates every phase by target (`sbom`, `sign` are now real targets).
-- Build images are fully qualified (`docker.io/...`). Syft/Grype pinned instead of `:latest`, and Grype
-  JSON reports are kept in `output/sbom/`.
-- Configuration drift detection uses SHA-256.
-- `--dashboards-url` is optional for `--role dc`, so a promoted DR can be reconfigured as primary.
+- `defsiem_build.sh` targets are now `test | wheel | offline | image | sbom | sign | smoke | all`.
+- SBOM/signing operate on wheels, offline installers, OCI images and SBOMs.
+- OpenSearch index template maps the DefSIEM alert schema; Dashboards gains a MITRE ATT&CK panel and
+  an events index pattern; Fluent Bit no longer emits a duplicate `@timestamp`.
+- The OpenAPI schema stays at `/api/openapi.json`; the CDN-dependent Swagger page is disabled.
 
-### Fixed
-- Every build aborted unless `DEFSIEM_WIN_CERT_PASS` was set, even unsigned builds.
-- Failure telemetry was never sent (`log_error` exited before `emit_telemetry`). The ERR trap also
-  passed only the first word of the failed command.
-- `SRC_COMMIT`/`PKG_COMMIT` were unset on resumed runs.
-- DEB packages were written to `output/debs/agents/<os>` instead of `output/debs/<os>`.
-- `defsiem_build.sh` was committed without the executable bit.
+### Removed
+- Upstream clone, rebranding, RPM/DEB/MSI compilation modules and their configuration.
 
-## [6.0.0] - 2026-12-24
+## [6.0.0] - [6.1.0] - 2026-12-24 (retired)
 
-### Added
-- Geo-distributed HA E2E on kind/Podman: DC and DR 3-node OpenSearch, CCR over mTLS, ISM
-  hot (180d) → warm → cold, Dashboards auto-provisioning, Fluent Bit sidecar, Manager and Agent.
+Releases of the earlier packaging build suite. Superseded by DefSIEM 1.0.0; see git history for details.

@@ -1,0 +1,51 @@
+# DefSIEM built-in rules: privilege use and escalation
+- id: DS-PRIV-2001
+  name: Interactive root shell via sudo
+  description: A user opened an interactive root shell through sudo.
+  level: 8
+  groups: [privilege_escalation, sudo]
+  mitre: {tactics: [TA0004], techniques: [T1548.003]}
+  summary: "{user.name} opened a root shell via sudo ({process.command_line})"
+  match:
+    all:
+      - {field: event.module, equals: sudo}
+      - {field: event.action, equals: command}
+      - {field: user.target.name, equals: root}
+      - {field: process.command_line, regex: '^(/usr)?/bin/(ba|z|k|c|tc|da)?sh(\s|$)|^(/usr)?/bin/su(\s|$)|\s-i(\s|$)|^(/usr)?/bin/(python\d?|perl)\s*$'}
+
+- id: DS-PRIV-2002
+  name: User not in sudoers attempted sudo
+  description: An account without sudo rights tried to run a privileged command.
+  level: 9
+  groups: [privilege_escalation, sudo, policy_violation]
+  mitre: {tactics: [TA0004], techniques: [T1548.003]}
+  summary: "{user.name} is not in sudoers but ran: {process.command_line}"
+  match:
+    all:
+      - {field: event.module, equals: sudo}
+      - {field: event.action, equals: not_in_sudoers}
+
+- id: DS-PRIV-2003
+  name: Repeated sudo password failures
+  description: Three or more sudo authentication failures by the same user within five minutes.
+  level: 8
+  groups: [privilege_escalation, sudo, authentication_failed]
+  mitre: {tactics: [TA0004, TA0006], techniques: [T1548.003, T1110]}
+  summary: "Repeated sudo password failures for {user.name}"
+  match:
+    all:
+      - {field: event.module, equals: sudo}
+      - {field: event.outcome, equals: failure}
+  threshold: {count: 3, within: 5m, group_by: [host.hostname, user.name], suppress: 15m}
+
+- id: DS-PRIV-2004
+  name: Failed su to root
+  description: A user failed to switch to the root account with su.
+  level: 6
+  groups: [privilege_escalation, su, authentication_failed]
+  mitre: {tactics: [TA0004], techniques: [T1548]}
+  summary: "{user.name} failed su to {user.target.name}"
+  match:
+    all:
+      - {field: event.module, equals: su}
+      - {field: event.action, equals: su_failed}

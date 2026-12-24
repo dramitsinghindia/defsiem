@@ -1,0 +1,87 @@
+# DefSIEM built-in rules: file integrity monitoring (events from the DefSIEM agent)
+- id: DS-FIM-4001
+  name: Critical authentication file changed
+  description: A file controlling authentication or privilege changed.
+  level: 12
+  groups: [fim, persistence, privilege_escalation]
+  mitre: {tactics: [TA0003, TA0004], techniques: [T1098, T1548]}
+  summary: "{event.action} {file.path} on {host.hostname}"
+  match:
+    all:
+      - {field: event.module, equals: fim}
+      - field: file.path
+        in:
+          - /etc/passwd
+          - /etc/shadow
+          - /etc/group
+          - /etc/gshadow
+          - /etc/sudoers
+          - /etc/ssh/sshd_config
+          - /etc/pam.d/sshd
+          - /etc/pam.d/sudo
+          - /etc/pam.d/system-auth
+          - /etc/pam.d/common-auth
+          - /etc/login.defs
+
+- id: DS-FIM-4002
+  name: Sudoers drop-in changed
+  description: A file under /etc/sudoers.d was created, modified or deleted.
+  level: 12
+  groups: [fim, privilege_escalation]
+  mitre: {tactics: [TA0004], techniques: [T1548.003]}
+  summary: "{event.action} {file.path} on {host.hostname}"
+  match:
+    all:
+      - {field: event.module, equals: fim}
+      - {field: file.path, startswith: /etc/sudoers.d/}
+
+- id: DS-FIM-4003
+  name: Scheduled task changed
+  description: A cron or systemd timer definition changed - a common persistence mechanism.
+  level: 10
+  groups: [fim, persistence]
+  mitre: {tactics: [TA0003, TA0002], techniques: [T1053.003, T1053.006]}
+  summary: "{event.action} {file.path} on {host.hostname}"
+  match:
+    all:
+      - {field: event.module, equals: fim}
+      - any:
+          - {field: file.path, startswith: [/etc/cron, /var/spool/cron]}
+          - {field: file.path, endswith: .timer}
+
+- id: DS-FIM-4004
+  name: SSH authorized_keys changed
+  description: An authorized_keys file changed, granting or removing key-based access.
+  level: 11
+  groups: [fim, persistence]
+  mitre: {tactics: [TA0003], techniques: [T1098.004]}
+  summary: "{event.action} {file.path} on {host.hostname}"
+  match:
+    all:
+      - {field: event.module, equals: fim}
+      - {field: file.path, endswith: [/authorized_keys, /authorized_keys2]}
+
+- id: DS-FIM-4005
+  name: Systemd service unit changed
+  description: A systemd unit file was created or modified outside a package update.
+  level: 9
+  groups: [fim, persistence]
+  mitre: {tactics: [TA0003], techniques: [T1543.002]}
+  summary: "{event.action} {file.path} on {host.hostname}"
+  match:
+    all:
+      - {field: event.module, equals: fim}
+      - {field: file.path, startswith: [/etc/systemd/system/, /usr/lib/systemd/system/, /lib/systemd/system/]}
+      - {field: file.path, endswith: .service}
+
+- id: DS-FIM-4006
+  name: Monitored file changed
+  description: Any change in a path under file integrity monitoring.
+  level: 5
+  groups: [fim]
+  mitre: {tactics: [TA0005], techniques: [T1565.001]}
+  summary: "{event.action} {file.path} on {host.hostname}"
+  match:
+    all:
+      - {field: event.module, equals: fim}
+      - {field: event.action, in: [created, modified, deleted, attributes_changed]}

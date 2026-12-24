@@ -1,0 +1,101 @@
+# DefSIEM built-in rules: authentication (sshd / PAM)
+- id: DS-AUTH-1001
+  name: SSH authentication failure
+  description: A password or key authentication attempt over SSH failed.
+  level: 5
+  groups: [authentication, authentication_failed, sshd]
+  mitre: {tactics: [TA0006], techniques: [T1110]}
+  summary: "SSH login failure for {user.name} from {source.ip}"
+  match:
+    all:
+      - {field: event.module, equals: sshd}
+      - {field: event.action, in: [password_failed, auth_failure, max_auth_attempts]}
+
+- id: DS-AUTH-1002
+  name: SSH login attempt with non-existent user
+  description: Someone attempted to log in with an account that does not exist - typical of scanning.
+  level: 6
+  groups: [authentication, authentication_failed, sshd, invalid_user]
+  mitre: {tactics: [TA0043, TA0006], techniques: [T1110.001]}
+  summary: "Invalid SSH user '{user.name}' from {source.ip}"
+  match:
+    all:
+      - {field: event.module, equals: sshd}
+      - {field: user.invalid, equals: true}
+
+- id: DS-AUTH-1003
+  name: SSH brute force
+  description: Eight or more SSH authentication failures from one source within two minutes.
+  level: 10
+  groups: [authentication, brute_force, sshd]
+  mitre: {tactics: [TA0006], techniques: [T1110.001]}
+  summary: "SSH brute force from {source.ip}"
+  match:
+    all:
+      - {field: event.module, equals: sshd}
+      - {field: event.outcome, equals: failure}
+  threshold: {count: 8, within: 2m, group_by: [source.ip], suppress: 10m}
+
+- id: DS-AUTH-1004
+  name: SSH password spraying
+  description: One source tried ten or more different user names within five minutes.
+  level: 11
+  groups: [authentication, password_spraying, sshd]
+  mitre: {tactics: [TA0006], techniques: [T1110.003]}
+  summary: "SSH password spraying from {source.ip}"
+  match:
+    all:
+      - {field: event.module, equals: sshd}
+      - {field: event.outcome, equals: failure}
+      - {field: user.name, exists: true}
+  threshold: {count: 10, within: 5m, group_by: [source.ip], distinct: user.name, suppress: 15m}
+
+- id: DS-AUTH-1005
+  name: Successful SSH login after repeated failures
+  description: A source that failed five or more times then authenticated successfully - likely a compromised credential.
+  level: 13
+  groups: [authentication, brute_force, compromise, sshd]
+  mitre: {tactics: [TA0006, TA0001], techniques: [T1110, T1078]}
+  summary: "SSH login for {user.name} from {source.ip} succeeded after brute force"
+  sequence:
+    within: 15m
+    by: [source.ip]
+    steps:
+      - count: 5
+        match:
+          all:
+            - {field: event.module, equals: sshd}
+            - {field: event.outcome, equals: failure}
+      - match:
+          all:
+            - {field: event.module, equals: sshd}
+            - {field: event.action, equals: logged_in}
+
+- id: DS-AUTH-1006
+  name: Direct SSH login as root
+  description: The root account logged in directly over SSH; this should be disabled in hardened environments.
+  level: 9
+  groups: [authentication, privileged_access, sshd]
+  mitre: {tactics: [TA0004, TA0001], techniques: [T1078.003]}
+  summary: "Root logged in over SSH from {source.ip}"
+  match:
+    all:
+      - {field: event.module, equals: sshd}
+      - {field: event.action, equals: logged_in}
+      - {field: user.name, equals: root}
+
+- id: DS-AUTH-1007
+  name: SSH login from outside the closed network
+  description: >-
+    Successful SSH login from an address outside RFC 1918 / loopback ranges.
+    In a captive network this indicates a boundary breach or misconfiguration.
+  level: 12
+  groups: [authentication, boundary, sshd]
+  mitre: {tactics: [TA0001], techniques: [T1133]}
+  summary: "SSH login for {user.name} from non-internal address {source.ip}"
+  match:
+    all:
+      - {field: event.module, equals: sshd}
+      - {field: event.action, equals: logged_in}
+      - {field: source.ip, exists: true}
+      - not: {field: source.ip, cidr: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8, "::1/128", "fc00::/7", "fe80::/10"]}

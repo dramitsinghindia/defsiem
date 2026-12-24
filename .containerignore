@@ -1,0 +1,9 @@
+.git
+defsiem_build
+output
+.ccache
+**/__pycache__
+**/*.pyc
+tests
+docs
+deploy

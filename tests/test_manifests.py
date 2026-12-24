@@ -87,25 +87,39 @@ def main():
     print("[dr] isolation")
     check(not [s for s in find(dr, "Service") if s["spec"].get("type") == "NodePort"], "dr: no NodePort (internal only)")
 
-    print("[defsiem] Manager + Agent")
+    print("[defsiem] server + agent")
     app = load("defsiem")
-    mgr = find(app, "Deployment", "defsiem-manager")
-    check(len(mgr) == 1, "Manager Deployment exists")
-    if mgr:
-        pod = mgr[0]["spec"]["template"]["spec"]
+    srv = find(app, "Deployment", "defsiem-server")
+    check(len(srv) == 1, "DefSIEM server Deployment exists")
+    if srv:
+        pod = srv[0]["spec"]["template"]["spec"]
         names = [c["name"] for c in pod["containers"]]
-        check(any("fluent" in n for n in names), "Fluent Bit runs as a sidecar in the Manager pod")
+        check(any("fluent" in n for n in names), "Fluent Bit runs as a sidecar in the server pod")
         shared = [v["name"] for v in pod.get("volumes", []) if "emptyDir" in v]
         mounts = [{m["name"] for m in c.get("volumeMounts", [])} for c in pod["containers"]]
-        check(any(all(v in m for m in mounts) for v in shared), "Manager and sidecar share an emptyDir volume")
-        check(any(m.get("mountPath") == "/var/defsiem/logs/alerts"
+        check(any(all(v in m for m in mounts) for v in shared), "server and sidecar share an emptyDir volume")
+        check(any(m.get("mountPath") == "/var/defsiem/logs"
                   for c in pod["containers"] for m in c.get("volumeMounts", [])),
-              "alerts volume mounted at /var/defsiem/logs/alerts")
+              "alert/event spool mounted at /var/defsiem/logs")
+        check(pod.get("securityContext", {}).get("runAsNonRoot") is True, "server pod runs as non-root")
+        check(all(c.get("securityContext", {}).get("readOnlyRootFilesystem") for c in pod["containers"]),
+              "all server-pod containers have a read-only root filesystem")
+        check(all("ALL" in c.get("securityContext", {}).get("capabilities", {}).get("drop", [])
+                  for c in pod["containers"]), "all server-pod containers drop every capability")
+        server_c = next(c for c in pod["containers"] if c["name"] == "defsiem-server")
+        check(server_c["args"][:2] == ["server", "run"], "server container runs 'defsiem server run'")
     check(not find(app, "DaemonSet"), "no Fluent Bit DaemonSet")
-    msvc = find(app, "Service", "defsiem-manager")
-    check(bool(msvc) and any(p["port"] == 1514 and p.get("protocol", "TCP") == "TCP"
-                             for p in msvc[0]["spec"]["ports"]), "Manager Service exposes 1514/TCP")
-    check(len(find(app, "Deployment", "defsiem-agent")) == 1, "Agent Deployment exists")
+    svc = find(app, "Service", "defsiem-server")
+    ports = {(p["port"], p.get("protocol", "TCP")) for p in svc[0]["spec"]["ports"]} if svc else set()
+    check((1514, "TCP") in ports, "server Service exposes 1514/TCP (agent mTLS channel)")
+    check((1515, "TCP") in ports, "server Service exposes 1515/TCP (enrollment)")
+    check((5514, "UDP") in ports, "server Service exposes syslog 5514/UDP")
+    agent = find(app, "Deployment", "defsiem-agent")
+    check(len(agent) == 1, "agent Deployment exists")
+    if agent:
+        args = agent[0]["spec"]["template"]["spec"]["containers"][0]["args"]
+        check("--auto-enroll" in args, "agent enrolls itself with a bootstrap token")
+    check(len(find(app, "NetworkPolicy")) == 1, "server NetworkPolicy restricts agent ports")
 
     print()
     if FAILURES:

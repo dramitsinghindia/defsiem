@@ -41,8 +41,15 @@ is_step_done(){ return 1; }; mark_step_done(){ :; }'
 echo "[cli] defsiem_build.sh contract"
 expect_exit 0  "--version exits 0"            "${REPO}/defsiem_build.sh" --version
 expect_output '^[0-9]+\.[0-9]+\.[0-9]+$' "--version prints semver"
+[[ "$(cat "${WORK}/out")" == "$(sed -n 's/^__version__ = "\(.*\)"/\1/p' "${REPO}/src/defsiem/__init__.py")" ]] \
+    && ok "--version matches the Python package version" || bad "--version differs from package version"
+v_py="$(sed -n 's/^version = "\(.*\)"/\1/p' "${REPO}/pyproject.toml")"
+v_conf="$(sed -n 's/^VERSION="\(.*\)"/\1/p' "${REPO}/build_settings.conf")"
+[[ "${v_py}" == "$(cat "${WORK}/out")" && "${v_conf}" == "${v_py}" ]] \
+    && ok "pyproject.toml, __init__.py and build_settings.conf agree on ${v_py}" \
+    || bad "version mismatch: pyproject=${v_py} conf=${v_conf} package=$(cat "${WORK}/out")"
 expect_exit 0  "--help exits 0"               "${REPO}/defsiem_build.sh" --help
-expect_output 'all, source, manager' "--help lists targets"
+expect_output 'all, test, wheel, offline' "--help lists targets"
 expect_exit 64 "invalid --target is rejected" "${REPO}/defsiem_build.sh" --target nope
 expect_exit 64 "unknown flag is rejected"     "${REPO}/defsiem_build.sh" --frobnicate
 
@@ -107,20 +114,21 @@ hash="$(PATH="${WORK}/bin:${PATH}" bash -c "set -euo pipefail; ${LOG_STUBS}; sou
 # -----------------------------------------------------------------------------
 echo "[supply-chain] checksums, signatures and SLSA v1 provenance"
 OUT="${WORK}/output"
-mkdir -p "${OUT}/rpms/manager" "${OUT}/debs/ubuntu2204" "${WORK}/bin2"
-echo rpm > "${OUT}/rpms/manager/defsiem-manager-1.0.x86_64.rpm"
-echo deb > "${OUT}/debs/ubuntu2204/defsiem-agent_1.0_amd64.deb"
-printf '#!/bin/sh\nexit 0\n' > "${WORK}/bin2/rpmsign"; chmod +x "${WORK}/bin2/rpmsign"
+mkdir -p "${OUT}/dist" "${OUT}/offline" "${OUT}/images" "${OUT}/sbom"
+echo whl > "${OUT}/dist/defsiem-1.0.0-py3-none-any.whl"
+echo tgz > "${OUT}/offline/defsiem-1.0.0-el9-x86_64.tar.gz"
+echo oci > "${OUT}/images/defsiem-1.0.0-x86_64.oci.tar"
+echo '{}' > "${OUT}/sbom/defsiem-1.0.0-el9.spdx.json"
+echo ignored > "${OUT}/offline/notes.txt"
 SIGN_ENV="${LOG_STUBS}
-OUTPUT_DIR_ABS='${OUT}' BASE_DIR='${REPO}' WAZUH_REPO=https://github.com/wazuh/wazuh.git PACKAGES_REPO=https://github.com/wazuh/wazuh-packages.git
-SRC_COMMIT=abc123 PKG_COMMIT=def456 WAZUH_TAG=v1.0 VERSION=1.0 TARGET=all SOURCE_DATE_EPOCH=1700000000
-BRAND_NAME_PROPER=Defsiem WINDOWS_CERT_PATH=/nonexistent WINDOWS_CERT_PASS="
+OUTPUT_DIR_ABS='${OUT}' BASE_DIR='${REPO}' VERSION=1.0.0 TARGET=all SOURCE_DATE_EPOCH=1735000000"
 if bash -c "set -euo pipefail; ${SIGN_ENV}; GPG_KEY_ID= SIGN_ARTIFACTS=0; source '${REPO}/lib/signing.sh'; sign_artifacts" >"${WORK}/out" 2>&1; then
     ok "unsigned run produces checksums + provenance"
     (cd "${OUT}" && sha256sum -c --quiet SHA256SUMS) && ok "SHA256SUMS verifies" || bad "SHA256SUMS does not verify"
+    [[ "$(wc -l < "${OUT}/SHA256SUMS")" -eq 4 ]] && ok "only shipped artifacts are covered" || bad "unexpected SHA256SUMS: $(cat "${OUT}/SHA256SUMS")"
     jq -e '._type == "https://in-toto.io/Statement/v1" and .predicateType == "https://slsa.dev/provenance/v1"
-           and (.subject | length) == 2
-           and (.predicate.buildDefinition.resolvedDependencies[0].digest.gitCommit == "abc123")' \
+           and (.subject | length) == 4
+           and (.predicate.buildDefinition.resolvedDependencies[0].uri | test("defsiem"))' \
         "${OUT}/provenance/slsa-provenance.json" >/dev/null && ok "provenance is a valid SLSA v1 statement" || bad "provenance malformed"
 else
     bad "unsigned signing phase failed: $(head -c 300 "${WORK}/out")"
@@ -130,9 +138,10 @@ if command -v gpg >/dev/null 2>&1; then
     mkdir -m 700 "${GNUPGHOME}"
     gpg --batch --quiet --passphrase '' --quick-gen-key "DefSIEM CI Test <ci@example.invalid>" ed25519 sign never >/dev/null 2>&1
     KID="$(gpg --list-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')"
-    if PATH="${WORK}/bin2:${PATH}" bash -c "set -euo pipefail; ${SIGN_ENV}; GPG_KEY_ID='${KID}' SIGN_ARTIFACTS=1; source '${REPO}/lib/signing.sh'; sign_artifacts" >"${WORK}/out" 2>&1; then
+    if bash -c "set -euo pipefail; ${SIGN_ENV}; GPG_KEY_ID='${KID}' SIGN_ARTIFACTS=1; source '${REPO}/lib/signing.sh'; sign_artifacts" >"${WORK}/out" 2>&1; then
         gpg --batch --verify "${OUT}/SHA256SUMS.asc" "${OUT}/SHA256SUMS" 2>/dev/null && ok "SHA256SUMS.asc verifies" || bad "SHA256SUMS.asc invalid"
-        gpg --batch --verify "${OUT}/debs/ubuntu2204/defsiem-agent_1.0_amd64.deb.asc" "${OUT}/debs/ubuntu2204/defsiem-agent_1.0_amd64.deb" 2>/dev/null && ok "DEB detached signature verifies" || bad "DEB signature invalid"
+        gpg --batch --verify "${OUT}/offline/defsiem-1.0.0-el9-x86_64.tar.gz.asc" "${OUT}/offline/defsiem-1.0.0-el9-x86_64.tar.gz" 2>/dev/null \
+            && ok "offline installer detached signature verifies" || bad "offline installer signature invalid"
     else
         bad "signed run failed: $(head -c 300 "${WORK}/out")"
     fi

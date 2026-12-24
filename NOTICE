@@ -1,19 +1,16 @@
-DefSIEM Tier-0 Build Suite
+DefSIEM
 Copyright (C) 2026 DefSIEM contributors
 
-The scripts, manifests and documentation in this repository are licensed under
-the GNU Affero General Public License v3.0 (see LICENSE).
+DefSIEM (the agent, server, detection engine, rules, console, air-gap tooling
+and build/deployment suite in this repository) is original software licensed
+under the GNU Affero General Public License v3.0 (see LICENSE).
 
-This suite downloads, modifies and packages third-party software at build time.
-None of that software is stored in this repository, and each component remains
-under its own license:
-
-  * Wazuh (https://github.com/wazuh/wazuh, https://github.com/wazuh/wazuh-packages)
-    - GNU General Public License v2. Packages produced by this suite are
-      derivative works of Wazuh and are distributed under GPLv2; the
-      corresponding (rebranded) source archive is emitted to output/source/.
+The reference deployment runs DefSIEM alongside separately distributed
+third-party software, which is not part of this repository and keeps its own
+license:
   * OpenSearch and OpenSearch Dashboards - Apache License 2.0
   * Fluent Bit - Apache License 2.0
-
-"Wazuh" is a registered trademark of Wazuh, Inc. DefSIEM is an independent
-project and is not affiliated with, sponsored or endorsed by Wazuh, Inc.
+Python dependencies installed by the offline installers (FastAPI, Starlette,
+Uvicorn, Pydantic, cryptography, PyYAML, PyJWT, httpx and their dependencies)
+are distributed under their respective permissive licenses; the SPDX SBOMs
+produced by `defsiem_build.sh --target sbom` list every component and license.

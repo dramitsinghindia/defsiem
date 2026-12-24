@@ -2,7 +2,7 @@
 # =============================================================================
 # lib/qa_tests.sh - Phase 8: Geo-distributed HA E2E QA (kind on Podman)
 # -----------------------------------------------------------------------------
-#  Agent --1514/tcp--> Manager --alerts.json--> [emptyDir] --> Fluent Bit sidecar
+#  Agent --1514/tcp mTLS--> DefSIEM server --alerts.json/events.json--> [emptyDir] --> Fluent Bit sidecar
 #        --> DC OpenSearch (3 nodes, NodePort 30920) --CCR over mTLS 9300--> DR (3 nodes)
 #
 # Sourced by defsiem_build.sh (which already runs `set -Eeuo pipefail` and the
@@ -10,7 +10,7 @@
 # lib/state.sh.
 #
 # Flow (run_integration_tests):
-#   A. kind cluster on Podman           G. Manager(+Fluent Bit sidecar) + Agent
+#   A. kind cluster on Podman           G. DefSIEM server(+Fluent Bit sidecar) + agent
 #   B. openssl PKI -> K8s Secrets       H. Inject failed-SSH event on the Agent
 #   C. Apply DC/DR manifests            I. Poll DC REST API via NodePort
 #   D. Wait for StatefulSets Ready      J. Poll DR REST API (CCR proof)
@@ -37,8 +37,8 @@ QA_HTPASSWD_IMAGE="${QA_HTPASSWD_IMAGE:-docker.io/library/httpd:2.4-alpine}"
 QA_DC_API_PORT=30920
 QA_DASHBOARDS_PORT=30561
 QA_DR_LOCAL_PORT=19200
-QA_MANAGER_IMAGE="localhost/defsiem-manager:qa"
-QA_AGENT_IMAGE="localhost/defsiem-agent:qa"
+QA_IMAGE="localhost/defsiem:qa"
+QA_CONSOLE_PORT=30443
 QA_NS_DC="defsiem-dc"
 QA_NS_DR="defsiem-dr"
 
@@ -53,7 +53,8 @@ QA_PF_PID=""
 QA_ALERT_INDEX=""
 QA_MARKER=""
 QA_AGENT_POD=""
-QA_MANAGER_POD=""
+QA_SERVER_POD=""
+QA_DEFSIEM_CURL_CFG=""
 QA_CLUSTER_CREATED=0
 
 # -----------------------------------------------------------------------------
@@ -79,10 +80,7 @@ _qa_preflight() {
     [[ -f "${LIB_DIR:-$(pwd)/lib}/setup_opensearch.sh" ]] || log_error "lib/setup_opensearch.sh not found."
     [[ -d "$(_qa_k8s_dir)" ]] || log_error "deploy/k8s manifests not found at $(_qa_k8s_dir)."
 
-    compgen -G "${OUTPUT_DIR_ABS}/rpms/manager/*.rpm" >/dev/null \
-        || log_error "No manager RPM in ${OUTPUT_DIR_ABS}/rpms/manager (build the manager first)."
-    compgen -G "${OUTPUT_DIR_ABS}/rpms/agents/el9/*.rpm" >/dev/null \
-        || log_error "No EL9 agent RPM in ${OUTPUT_DIR_ABS}/rpms/agents/el9 (build agents first)."
+    [[ -f "${BASE_DIR:-$(pwd)}/Containerfile" ]] || log_error "Containerfile not found at the repository root."
 
     if [[ "$(id -u)" -ne 0 ]]; then
         log_warn "Running rootless: rootless kind-on-podman cannot raise RLIMIT_MEMLOCK, so bootstrap.memory_lock=true will fail. Run the smoke target with sudo."
@@ -96,39 +94,13 @@ _qa_preflight() {
 }
 
 # -----------------------------------------------------------------------------
-# Images (built from the Tier-0 RPMs, side-loaded into kind)
+# Image (built from this repository, side-loaded into kind)
 # -----------------------------------------------------------------------------
-_qa_stage_rpms() {
-    local src="$1" dst="$2" rpm n=0
-    rm -rf "${dst}"
-    mkdir -p "${dst}"
-    for rpm in "${src}"/*.rpm; do
-        [[ -e "${rpm}" ]] || continue
-        case "$(basename "${rpm}")" in
-            *debuginfo*|*debugsource*) continue ;;
-        esac
-        cp -f "${rpm}" "${dst}/"
-        n=$((n + 1))
-    done
-    (( n > 0 )) || log_error "No installable RPMs found in ${src}."
-}
-
 _qa_build_images() {
-    local k8s ctx_mgr ctx_agt
-    k8s="$(_qa_k8s_dir)"
-    ctx_mgr="${QA_WORK_DIR}/ctx-manager"
-    ctx_agt="${QA_WORK_DIR}/ctx-agent"
-
-    _qa_stage_rpms "${OUTPUT_DIR_ABS}/rpms/manager" "${ctx_mgr}"
-    _qa_stage_rpms "${OUTPUT_DIR_ABS}/rpms/agents/el9" "${ctx_agt}"
-
-    log_info "Building QA images from Tier-0 RPMs..."
-    podman build --pull=missing -f "${k8s}/images/Containerfile.manager" -t "${QA_MANAGER_IMAGE}" "${ctx_mgr}"
-    podman build --pull=missing -f "${k8s}/images/Containerfile.agent" -t "${QA_AGENT_IMAGE}" "${ctx_agt}"
-
-    podman save --format docker-archive -o "${QA_WORK_DIR}/manager.tar" "${QA_MANAGER_IMAGE}"
-    podman save --format docker-archive -o "${QA_WORK_DIR}/agent.tar" "${QA_AGENT_IMAGE}"
-    log_success "QA images built: ${QA_MANAGER_IMAGE}, ${QA_AGENT_IMAGE}"
+    log_info "Building the DefSIEM image from source (${QA_IMAGE})..."
+    podman build --pull=missing -f "${BASE_DIR:-$(pwd)}/Containerfile" -t "${QA_IMAGE}" "${BASE_DIR:-$(pwd)}"
+    podman save --format docker-archive -o "${QA_WORK_DIR}/defsiem.tar" "${QA_IMAGE}"
+    log_success "QA image built: ${QA_IMAGE}"
 }
 
 # -----------------------------------------------------------------------------
@@ -308,7 +280,54 @@ EOF
         --from-file=ca.pem="${p}/ca.pem" \
         --from-file=dashboards.pem="${p}/dashboards.pem" \
         --from-file=dashboards-key.pem="${p}/dashboards-key.pem"
+    _qa_create_defsiem_secrets
     log_success "Secrets injected into both namespaces."
+}
+
+# DefSIEM's own PKI (agent mTLS + console TLS) is issued by the product itself.
+_qa_create_defsiem_secrets() {
+    local d="${QA_PKI_DIR}/defsiem" s="${QA_SECRETS_DIR}" san
+    mkdir -p "${d}"
+    local -a sans=()
+    for san in defsiem-server defsiem-server.defsiem-dc defsiem-server.defsiem-dc.svc \
+               defsiem-server.defsiem-dc.svc.cluster.local localhost 127.0.0.1; do
+        sans+=(--san "${san}")
+    done
+    podman run --rm --user 0 -v "${d}:/out:Z" "${QA_IMAGE}" pki init --out /out "${sans[@]}" >/dev/null
+    # Console admin password must satisfy the product password policy (>=12 chars, 3 classes).
+    printf 'Qa-%s-9z' "$(openssl rand -hex 12)" > "${s}/defsiem-admin-password"
+    openssl rand -hex 32 > "${s}/defsiem-enrollment-token"
+    chmod 0600 "${s}"/defsiem-* "${d}"/*
+    jq -n --rawfile pw "${s}/defsiem-admin-password" '{username: "admin", password: $pw}' > "${s}/defsiem-login.json"
+    chmod 0600 "${s}/defsiem-login.json"
+
+    _qa_apply_secret "${QA_NS_DC}" defsiem-pki \
+        --from-file=ca.pem="${d}/ca.pem" --from-file=ca-key.pem="${d}/ca-key.pem" \
+        --from-file=server.pem="${d}/server.pem" --from-file=server-key.pem="${d}/server-key.pem"
+    _qa_apply_secret "${QA_NS_DC}" defsiem-server-secrets \
+        --from-file=admin-password="${s}/defsiem-admin-password" \
+        --from-file=enrollment-token="${s}/defsiem-enrollment-token"
+    _qa_apply_secret "${QA_NS_DC}" defsiem-agent-bootstrap \
+        --from-file=token="${s}/defsiem-enrollment-token" --from-file=ca.pem="${d}/ca.pem"
+}
+
+# curl against the DefSIEM console API (CA-pinned; bearer token via 0600 config file).
+_qa_defsiem_api() {
+    local path="$1"
+    shift
+    curl --silent --show-error --fail --max-time 20 --cacert "${QA_PKI_DIR}/defsiem/ca.pem" \
+         --config "${QA_DEFSIEM_CURL_CFG}" "$@" "https://127.0.0.1:${QA_CONSOLE_PORT}${path}"
+}
+
+_qa_defsiem_login() {
+    local token
+    token="$(curl --silent --show-error --fail --max-time 20 --cacert "${QA_PKI_DIR}/defsiem/ca.pem" \
+        -H 'Content-Type: application/json' --data-binary "@${QA_SECRETS_DIR}/defsiem-login.json" \
+        "https://127.0.0.1:${QA_CONSOLE_PORT}/api/v1/auth/login" | jq -r '.token')" || return 1
+    [[ -n "${token}" && "${token}" != "null" ]] || return 1
+    QA_DEFSIEM_CURL_CFG="${QA_SECRETS_DIR}/defsiem-curl.cfg"
+    printf 'header = "Authorization: Bearer %s"\n' "${token}" > "${QA_DEFSIEM_CURL_CFG}"
+    chmod 0600 "${QA_DEFSIEM_CURL_CFG}"
 }
 
 # -----------------------------------------------------------------------------
@@ -400,48 +419,64 @@ _qa_configure_sites() {
 }
 
 # -----------------------------------------------------------------------------
-# G. DefSIEM Manager (+ Fluent Bit sidecar) and Agent
+# G. DefSIEM server (+ Fluent Bit sidecar) and agent
 # -----------------------------------------------------------------------------
 _qa_deploy_defsiem() {
-    log_info "G. Loading DefSIEM images into kind and deploying Manager + Agent..."
-    kind load image-archive "${QA_WORK_DIR}/manager.tar" --name "${QA_CLUSTER_NAME}"
-    kind load image-archive "${QA_WORK_DIR}/agent.tar" --name "${QA_CLUSTER_NAME}"
+    log_info "G. Loading the DefSIEM image into kind and deploying server (+Fluent Bit sidecar) and agent..."
+    kind load image-archive "${QA_WORK_DIR}/defsiem.tar" --name "${QA_CLUSTER_NAME}"
 
     _qa_kubectl apply -k "$(_qa_k8s_dir)/defsiem"
-    _qa_kubectl -n "${QA_NS_DC}" rollout status deployment/defsiem-manager --timeout="${QA_ROLLOUT_TIMEOUT}"
+    _qa_kubectl -n "${QA_NS_DC}" rollout status deployment/defsiem-server --timeout="${QA_ROLLOUT_TIMEOUT}"
     _qa_kubectl -n "${QA_NS_DC}" rollout status deployment/defsiem-agent --timeout="${QA_ROLLOUT_TIMEOUT}"
 
-    QA_MANAGER_POD="$(_qa_kubectl -n "${QA_NS_DC}" get pod -l app.kubernetes.io/name=defsiem-manager \
+    QA_SERVER_POD="$(_qa_kubectl -n "${QA_NS_DC}" get pod -l app.kubernetes.io/name=defsiem-server \
         --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')"
     QA_AGENT_POD="$(_qa_kubectl -n "${QA_NS_DC}" get pod -l app.kubernetes.io/name=defsiem-agent \
         --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')"
-    [[ -n "${QA_MANAGER_POD}" && -n "${QA_AGENT_POD}" ]] || log_error "Manager/Agent pods not found."
+    [[ -n "${QA_SERVER_POD}" && -n "${QA_AGENT_POD}" ]] || log_error "DefSIEM server/agent pods not found."
 
-    log_info "Waiting for agent '${QA_AGENT_POD}' to report Active on the Manager..."
+    log_info "Waiting for agent '${QA_AGENT_POD}' to enroll and connect over mTLS (1514/TCP)..."
     local deadline out=""
     deadline=$((SECONDS + 300))
     while (( SECONDS < deadline )); do
-        out="$(_qa_kubectl -n "${QA_NS_DC}" exec "${QA_MANAGER_POD}" -c defsiem-manager -- \
-            /var/defsiem/bin/agent_control -l 2>/dev/null || true)"
-        if grep -Eq "Name: ${QA_AGENT_POD},.*Active" <<<"${out}"; then
-            log_success "Agent '${QA_AGENT_POD}' connected to Manager over 1514/TCP."
+        if [[ -n "${QA_DEFSIEM_CURL_CFG}" ]] || _qa_defsiem_login 2>/dev/null; then
+            out="$(_qa_defsiem_api /api/v1/agents 2>/dev/null || true)"
+            if jq -e --arg n "${QA_AGENT_POD}" \
+                   '.items[] | select(.name == $n and .status == "active" and .connected == 1)' <<<"${out}" >/dev/null 2>&1; then
+                log_success "Agent '${QA_AGENT_POD}' enrolled and online (console API via NodePort ${QA_CONSOLE_PORT})."
+                return 0
+            fi
+        fi
+        sleep 5
+    done
+    log_warn "agents: ${out}"
+    log_error "Agent did not come online within 300s."
+}
+
+# DefSIEM itself must have raised the alert before we look for it in OpenSearch.
+_qa_verify_defsiem_alert() {
+    local deadline out=""
+    deadline=$((SECONDS + 120))
+    while (( SECONDS < deadline )); do
+        out="$(_qa_defsiem_api "/api/v1/alerts?q=${QA_MARKER}" 2>/dev/null || true)"
+        if jq -e '.total >= 1' <<<"${out}" >/dev/null 2>&1; then
+            log_success "DefSIEM raised: $(jq -r '[.items[].rule_id] | unique | join(", ")' <<<"${out}") for marker ${QA_MARKER}."
             return 0
         fi
-        sleep 10
+        sleep 3
     done
-    log_warn "agent_control output: ${out}"
-    log_error "Agent did not reach Active state within 300s."
+    log_error "DefSIEM did not raise an alert for ${QA_MARKER}: ${out:0:400}"
 }
 
 # -----------------------------------------------------------------------------
-# H. Trigger alert: sshd invalid-user failure (rule 5710, level 5)
+# H. Trigger alert: sshd invalid-user failure (DefSIEM rules DS-AUTH-1001 / DS-AUTH-1002)
 # -----------------------------------------------------------------------------
 _qa_trigger_alert() {
     local line
     line="$(date '+%b %e %H:%M:%S') ${QA_AGENT_POD} sshd[$((RANDOM + 1000))]: Failed password for invalid user ${QA_MARKER} from 203.0.113.50 port $((RANDOM % 20000 + 40000)) ssh2"
     # shellcheck disable=SC2016 # $1 is expanded by the remote shell, not here
     _qa_kubectl -n "${QA_NS_DC}" exec "${QA_AGENT_POD}" -c defsiem-agent -- \
-        /bin/bash -c 'printf "%s\n" "$1" >> /var/log/secure' _ "${line}"
+        /bin/sh -c 'printf "%s\n" "$1" >> /var/log/secure' _ "${line}"
     log_info "H. Injected failed-SSH event for invalid user '${QA_MARKER}' on agent '${QA_AGENT_POD}'."
 }
 
@@ -625,12 +660,13 @@ run_integration_tests() {
     _qa_configure_sites                # E + F
     _qa_deploy_defsiem                 # G
     _qa_trigger_alert                  # H
+    _qa_verify_defsiem_alert           # H (detected by DefSIEM)
     _qa_verify_dc                      # I
     _qa_verify_ism_attached
     _qa_verify_dashboards
     _qa_verify_dr                      # J
 
-    log_success "E2E QA passed: Agent -> Manager -> Fluent Bit -> DC OpenSearch -> CCR(mTLS) -> DR."
+    log_success "E2E QA passed: Agent -(mTLS)-> DefSIEM server -> Fluent Bit -> DC OpenSearch -> CCR(mTLS) -> DR."
     trap - EXIT
     _qa_teardown                       # K
     mark_step_done "qa_integration"

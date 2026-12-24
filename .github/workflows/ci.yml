@@ -27,12 +27,35 @@ jobs:
       - name: Install pinned linters
         run: pipx install shellcheck-py==0.10.0.1 && pipx install yamllint==1.35.1
       - name: shellcheck
-        run: shellcheck -x -S style defsiem_build.sh lib/*.sh tests/*.sh
+        run: shellcheck -x -S style defsiem_build.sh lib/*.sh tests/*.sh packaging/*.sh
       - name: yamllint
         run: yamllint -s .
 
+  python:
+    name: Python ${{ matrix.python }} - lint, unit, integration and E2E tests
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install
+        run: python -m pip install --upgrade pip && python -m pip install -e ".[test]" pyflakes
+      - name: pyflakes
+        run: python -m pyflakes src tests
+      - name: Console JavaScript syntax
+        run: node --check src/defsiem/server/console/app.js
+      - name: Built-in rules validate
+        run: defsiem rules validate
+      - name: pytest
+        run: python -m pytest -o addopts="" -q
+
   test:
-    name: Unit and conformance tests
+    name: Build-suite and conformance tests
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

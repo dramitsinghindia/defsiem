@@ -1,5 +1,6 @@
-# Release pipeline: build all packages, scan, sign, run the kind/Podman
-# geo-HA E2E test, then publish a GitHub Release. Runs on version tags or manually.
+# Release pipeline (version tags or manual): test -> wheel + air-gap installers +
+# OCI image -> SBOM / vulnerability gate -> signatures + SLSA provenance ->
+# kind/Podman geo-HA E2E -> GitHub Release.
 name: Release
 
 on:
@@ -24,43 +25,40 @@ env:
 
 jobs:
   build:
-    name: Build ${{ matrix.target }}
+    name: Test, package, image
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [manager, agents, windows]
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: test "${GITHUB_REF_NAME#v}" = "$(./defsiem_build.sh --version)"
       - name: Prerequisites
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq podman uuid-runtime jq
-      - name: Build
-        run: sudo -E ./defsiem_build.sh --target ${{ matrix.target }}
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq podman jq
+      - name: test, wheel, offline installers, image, SBOM + vulnerability gate
+        run: |
+          for t in test wheel offline image sbom; do sudo -E ./defsiem_build.sh --target "$t"; done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: packages-${{ matrix.target }}
+          name: build-output
           path: |
-            output/rpms/
-            output/debs/
-            output/windows/
-            output/source/
+            output/dist/
+            output/offline/*.tar.gz
+            output/images/
+            output/sbom/
           if-no-files-found: error
           retention-days: 14
 
-  scan-and-sign:
-    name: SBOM, vulnerability gate, signing, provenance
+  sign:
+    name: Checksums, signatures, provenance
     needs: build
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: packages-*
-          merge-multiple: true
+          name: build-output
           path: output/
-      - name: Prerequisites
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq podman uuid-runtime jq gnupg rpm osslsigncode
       - name: Import release signing key
         env:
           GPG_PRIVATE_KEY: ${{ secrets.DEFSIEM_GPG_PRIVATE_KEY }}
@@ -72,15 +70,12 @@ jobs:
             echo "::warning::DEFSIEM_GPG_PRIVATE_KEY secret not set - release artifacts will be UNSIGNED."
             echo "SIGN=0" >> "${GITHUB_ENV}"
           fi
-      - name: SBOM + Grype gate
-        run: sudo -E ./defsiem_build.sh --target sbom
-      - name: Sign, checksum, provenance
+      - name: Sign
         env:
           DEFSIEM_GPG_KEY_ID: ${{ secrets.DEFSIEM_GPG_KEY_ID }}
-          DEFSIEM_WIN_CERT_PASS: ${{ secrets.DEFSIEM_WIN_CERT_PASS }}
         run: |
           sed -i "s/^SIGN_ARTIFACTS=.*/SIGN_ARTIFACTS=${SIGN}/" build_settings.conf
-          sudo -E env GNUPGHOME="${HOME}/.gnupg" ./defsiem_build.sh --target sign
+          ./defsiem_build.sh --target sign
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-bundle
@@ -95,14 +90,9 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: packages-*
-          merge-multiple: true
-          path: output/
       - name: Prerequisites (podman, kind, kubectl, jq)
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq podman uuid-runtime jq
+          sudo apt-get update -qq && sudo apt-get install -y -qq podman jq
           if ! command -v kind >/dev/null; then
             curl -sSfLo kind "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
             sudo install -m 0755 kind /usr/local/bin/kind
@@ -110,7 +100,7 @@ jobs:
           kubectl version --client
           sudo sysctl -w vm.max_map_count=262144
       - name: E2E
-        run: sudo -E SMOKE_TESTS=1 ./defsiem_build.sh --target smoke
+        run: sudo -E ./defsiem_build.sh --target smoke
       - name: Diagnostics
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -121,7 +111,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [scan-and-sign, e2e]
+    needs: [sign, e2e]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
@@ -135,7 +125,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mapfile -t files < <(find output -type f \( -name '*.rpm' -o -name '*.deb' -o -name '*.msi' -o -name '*.asc' \
-                                 -o -name 'SHA256SUMS' -o -name '*.spdx.json' -o -name 'slsa-provenance.json' \))
+          mapfile -t files < <(find output -maxdepth 2 -type f \( -name '*.whl' -o -name 'defsiem-*.tar.gz' \
+                                 -o -name '*.oci.tar' -o -name '*.asc' -o -name 'SHA256SUMS' -o -name '*.spdx.json' \
+                                 -o -name 'slsa-provenance.json' \))
           gh release create "${GITHUB_REF_NAME}" "${files[@]}" --repo "${GITHUB_REPOSITORY}" \
              --title "DefSIEM ${GITHUB_REF_NAME}" --generate-notes --verify-tag

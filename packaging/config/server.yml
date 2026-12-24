@@ -1,0 +1,38 @@
+# DefSIEM server configuration (/etc/defsiem/server.yml)
+# Secrets never go in this file: use /etc/defsiem/server.env (0600) for
+#   DEFSIEM_ADMIN_PASSWORD=...        first-start bootstrap of the 'admin' user
+#   DEFSIEM_OPENSEARCH_PASSWORD=...   only if outputs.opensearch.enabled
+site: dc
+data_dir: /var/lib/defsiem
+listen:
+  agents: 0.0.0.0:1514          # mutual TLS, agents only
+  enrollment: 0.0.0.0:1515      # TLS + one-time enrollment token
+  api: 0.0.0.0:8443             # HTTPS console + REST API
+  syslog_udp: 0.0.0.0:514       # network devices (set to "" to disable)
+  syslog_tcp: 0.0.0.0:514
+tls:
+  # Created on first start under <data_dir>/pki if absent. Point these at
+  # certificates from your organisation's PKI to use them instead.
+  server_sans: [siem.example.internal, localhost, 127.0.0.1]
+rules:
+  builtin: true
+  dirs: [/var/lib/defsiem/rules]   # local rules; signed bundles install into <dir>/bundle
+outputs:
+  file:
+    enabled: true
+    alerts_path: /var/defsiem/logs/alerts/alerts.json
+    events_path: /var/defsiem/logs/events/events.json
+    write_events: true
+    max_bytes: 104857600
+    backups: 10
+  opensearch:
+    enabled: false
+    url: https://opensearch-dc.example.internal:9200
+    username: defsiem-ingest
+    password_env: DEFSIEM_OPENSEARCH_PASSWORD
+    ca_cert: /etc/defsiem/opensearch-ca.pem
+    ship_events: true
+bundles:
+  trust_keys: [/etc/defsiem/bundle-signing.pub]
+retention:
+  alerts_days: 400

@@ -47,6 +47,9 @@ sos_defaults() {
     # DC
     SOS_DASHBOARDS_URL=""
     SOS_INDEX_PATTERN="defsiem-alerts-*"
+    SOS_EVENTS_PATTERN="defsiem-events-*"
+    SOS_EVENTS_TEMPLATE_NAME="defsiem-events"
+    SOS_EVENTS_AUTOFOLLOW_NAME="defsiem-events-autofollow"
     SOS_INDEX_PATTERN_ID="defsiem-alerts"
     SOS_ISM_POLICY_ID="defsiem-alerts-lifecycle"
     SOS_TEMPLATE_NAME="defsiem-alerts"
@@ -88,7 +91,8 @@ Common:
 DC (--role dc):
   --dashboards-url URL          OpenSearch Dashboards endpoint (omit to skip saved objects,
                                 e.g. when re-running dc against a promoted DR site)
-  --index-pattern PATTERN       Default: defsiem-alerts-*
+  --index-pattern PATTERN       Alert indices (default: defsiem-alerts-*)
+  --events-pattern PATTERN      Normalised event indices (default: defsiem-events-*)
   --hot-age AGE                 Hot residency before warm (default: 180d = 6 months)
   --cold-age AGE                Index age at which warm -> cold (default: 365d)
   --hot-replicas N              Replicas while hot (default: 0; one hot node in QA)
@@ -126,6 +130,7 @@ sos_parse_args() {
             --timeout)           SOS_TIMEOUT="${2:-}"; shift 2 ;;
             --dashboards-url)    SOS_DASHBOARDS_URL="${2:-}"; shift 2 ;;
             --index-pattern)     SOS_INDEX_PATTERN="${2:-}"; shift 2 ;;
+            --events-pattern)    SOS_EVENTS_PATTERN="${2:-}"; shift 2 ;;
             --hot-age)           SOS_HOT_AGE="${2:-}"; shift 2 ;;
             --cold-age)          SOS_COLD_AGE="${2:-}"; shift 2 ;;
             --hot-replicas)      SOS_HOT_REPLICAS="${2:-}"; shift 2 ;;
@@ -292,11 +297,12 @@ sos_dc_push_ism_policy() {
         --arg hot "${SOS_HOT_AGE}" \
         --arg cold "${SOS_COLD_AGE}" \
         --arg pattern "${SOS_INDEX_PATTERN}" \
+        --arg events "${SOS_EVENTS_PATTERN}" \
         --argjson warm_replicas "${SOS_WARM_REPLICAS}" '
     def retry: {"count": 5, "backoff": "exponential", "delay": "10m"};
     {
       "policy": {
-        "description": ("DefSIEM alerts lifecycle: hot " + $hot + " -> warm -> cold at " + $cold),
+        "description": ("DefSIEM alert/event lifecycle: hot " + $hot + " -> warm -> cold at " + $cold),
         "default_state": "hot",
         "states": [
           {
@@ -325,7 +331,7 @@ sos_dc_push_ism_policy() {
             "transitions": []
           }
         ],
-        "ism_template": [ { "index_patterns": [ $pattern ], "priority": 100 } ]
+        "ism_template": [ { "index_patterns": [ $pattern, $events ], "priority": 100 } ]
       }
     }' > "${body}"
 
@@ -370,31 +376,41 @@ sos_dc_push_index_template() {
           "index.soft_deletes.retention_lease.period": "12h"
         },
         "mappings": {
+          "date_detection": false,
           "dynamic_templates": [
+            { "ip_fields": { "match": "ip", "mapping": { "type": "ip", "ignore_malformed": true } } },
             { "strings_as_keyword": {
                 "match_mapping_type": "string",
                 "mapping": { "type": "keyword", "ignore_above": 1024 } } }
           ],
           "properties": {
-            "@timestamp": { "type": "date" },
-            "timestamp":  { "type": "date",
-                            "format": "yyyy-MM-dd'\''T'\''HH:mm:ss.SSSZ||strict_date_optional_time||epoch_millis" },
-            "full_log":   { "type": "text" },
-            "location":   { "type": "keyword" },
+            "@timestamp":  { "type": "date", "format": "yyyy-MM-dd'\''T'\''HH:mm:ss.SSSZ||strict_date_optional_time||epoch_millis" },
+            "timestamp":   { "type": "date", "format": "yyyy-MM-dd'\''T'\''HH:mm:ss.SSSZ||strict_date_optional_time||epoch_millis" },
+            "event_time":  { "type": "date", "format": "yyyy-MM-dd'\''T'\''HH:mm:ss.SSSZ||strict_date_optional_time||epoch_millis", "ignore_malformed": true },
+            "ingest_time": { "type": "date" },
+            "id":          { "type": "keyword" },
+            "kind":        { "type": "keyword" },
+            "site":        { "type": "keyword" },
+            "status":      { "type": "keyword" },
+            "full_log":    { "type": "text" },
             "defsiem_site": { "type": "keyword" },
             "rule": { "properties": {
                 "id":          { "type": "keyword" },
+                "name":        { "type": "text", "fields": { "keyword": { "type": "keyword", "ignore_above": 512 } } },
+                "description": { "type": "text" },
+                "summary":     { "type": "text", "fields": { "keyword": { "type": "keyword", "ignore_above": 512 } } },
                 "level":       { "type": "integer" },
-                "description": { "type": "text", "fields": { "keyword": { "type": "keyword", "ignore_above": 512 } } },
+                "severity":    { "type": "keyword" },
+                "kind":        { "type": "keyword" },
                 "groups":      { "type": "keyword" },
-                "firedtimes":  { "type": "long" } } },
-            "agent":   { "properties": { "id": { "type": "keyword" }, "name": { "type": "keyword" }, "ip": { "type": "keyword" } } },
-            "manager": { "properties": { "name": { "type": "keyword" } } },
-            "decoder": { "properties": { "name": { "type": "keyword" }, "parent": { "type": "keyword" } } },
-            "data":    { "properties": {
-                "srcip":   { "type": "ip", "ignore_malformed": true },
-                "srcuser": { "type": "keyword" },
-                "dstuser": { "type": "keyword" } } }
+                "mitre": { "properties": { "tactics": { "type": "keyword" }, "techniques": { "type": "keyword" } } } } },
+            "agent":       { "properties": { "id": { "type": "keyword" }, "name": { "type": "keyword" } } },
+            "source":      { "properties": { "port": { "type": "integer" } } },
+            "destination": { "properties": { "port": { "type": "integer" } } },
+            "user":        { "properties": { "name": { "type": "keyword" } } },
+            "correlation": { "properties": { "type": { "type": "keyword" }, "group": { "type": "keyword" },
+                                             "count": { "type": "integer" }, "span_seconds": { "type": "float" } } },
+            "data":        { "type": "object", "dynamic": true }
           }
         }
       },
@@ -405,6 +421,45 @@ sos_dc_push_index_template() {
     sos_ok "Index template '${SOS_TEMPLATE_NAME}' applied to '${SOS_INDEX_PATTERN}' (hot tier, replicas=${SOS_HOT_REPLICAS})."
 }
 
+sos_dc_push_events_template() {
+    local body="${SOS_TMP}/events_template.json"
+    jq -n --arg pattern "${SOS_EVENTS_PATTERN}" --argjson hot_replicas "${SOS_HOT_REPLICAS}" '
+    {
+      "index_patterns": [ $pattern ],
+      "priority": 200,
+      "template": {
+        "settings": {
+          "index.number_of_shards": 1,
+          "index.number_of_replicas": $hot_replicas,
+          "index.refresh_interval": "10s",
+          "index.codec": "best_compression",
+          "index.routing.allocation.require.temp": "hot",
+          "index.mapping.total_fields.limit": 5000,
+          "index.soft_deletes.enabled": true,
+          "index.soft_deletes.retention_lease.period": "12h"
+        },
+        "mappings": {
+          "date_detection": false,
+          "dynamic_templates": [
+            { "ip_fields": { "match": "ip", "mapping": { "type": "ip", "ignore_malformed": true } } },
+            { "strings_as_keyword": { "match_mapping_type": "string",
+                                      "mapping": { "type": "keyword", "ignore_above": 1024 } } }
+          ],
+          "properties": {
+            "@timestamp":  { "type": "date", "format": "yyyy-MM-dd'\''T'\''HH:mm:ss.SSSZ||strict_date_optional_time||epoch_millis", "ignore_malformed": true },
+            "ingest_time": { "type": "date" },
+            "message":     { "type": "text" },
+            "event": { "properties": { "original": { "type": "text" }, "module": { "type": "keyword" },
+                                       "action": { "type": "keyword" }, "outcome": { "type": "keyword" } } }
+          }
+        }
+      },
+      "_meta": { "managed_by": "defsiem setup_opensearch.sh" }
+    }' > "${body}"
+    sos_call PUT "${SOS_URL}/_index_template/${SOS_EVENTS_TEMPLATE_NAME}" "${body}"
+    sos_ok "Index template '${SOS_EVENTS_TEMPLATE_NAME}' applied to '${SOS_EVENTS_PATTERN}'."
+}
+
 # Least-privilege writer for the Fluent Bit sidecar (no admin creds in pods).
 sos_dc_push_ingest_identity() {
     if [[ -z "${DEFSIEM_INGEST_PASSWORD:-}" ]]; then
@@ -413,11 +468,11 @@ sos_dc_push_ingest_identity() {
     fi
     local role="defsiem_alerts_writer" f
     f="${SOS_TMP}/role.json"
-    jq -n --arg pattern "${SOS_INDEX_PATTERN}" '{
-      "description": "DefSIEM Fluent Bit sidecar: append-only writer for alert indices",
+    jq -n --arg pattern "${SOS_INDEX_PATTERN}" --arg events "${SOS_EVENTS_PATTERN}" '{
+      "description": "DefSIEM Fluent Bit sidecar: append-only writer for alert and event indices",
       "cluster_permissions": [ "cluster_monitor", "cluster_composite_ops", "indices:data/write/bulk" ],
       "index_permissions": [ {
-        "index_patterns": [ $pattern ],
+        "index_patterns": [ $pattern, $events ],
         "allowed_actions": [ "create_index", "write", "indices:admin/mapping/put", "indices:data/write/bulk*" ]
       } ]
     }' > "${f}"
@@ -439,6 +494,7 @@ sos_dc_build_saved_objects() {
     local out="$1"
     jq -n \
         --arg ip_id "${SOS_INDEX_PATTERN_ID}" \
+        --arg events "${SOS_EVENTS_PATTERN}" \
         --arg pattern "${SOS_INDEX_PATTERN}" '
     def ip_ref: [ { "name": "kibanaSavedObjectMeta.searchSourceJSON.index", "type": "index-pattern", "id": $ip_id } ];
     def vis_search: { "query": { "query": "", "language": "kuery" }, "filter": [],
@@ -506,15 +562,28 @@ sos_dc_build_saved_objects() {
       }),
 
       vis("defsiem-top-rules"; "DefSIEM - Top Triggered Rules";
-          "Most frequent rules (id and description)";
+          "Most frequent detection rules (id and name)";
       {
         "type": "table",
         "aggs": [ count_agg,
                   terms_agg("2"; "bucket"; "rule.id"; 10),
-                  terms_agg("3"; "bucket"; "rule.description.keyword"; 1) ],
+                  terms_agg("3"; "bucket"; "rule.name.keyword"; 1) ],
         "params": { "perPage": 10, "showPartialRows": false, "showMetricsAtAllLevels": false,
                     "showTotal": false, "totalFunc": "sum", "percentageCol": "" }
       }),
+
+      vis("defsiem-mitre-techniques"; "DefSIEM - MITRE ATT&CK Techniques";
+          "Alerts per ATT&CK technique";
+      {
+        "type": "horizontal_bar",
+        "aggs": [ count_agg, terms_agg("2"; "segment"; "rule.mitre.techniques"; 15) ],
+        "params": { "type": "histogram", "addTooltip": true, "addLegend": false }
+      }),
+
+      {
+        "type": "index-pattern", "id": "defsiem-events",
+        "attributes": { "title": $events, "timeFieldName": "@timestamp" }
+      },
 
       {
         "type": "dashboard", "id": "defsiem-overview",
@@ -531,7 +600,9 @@ sos_dc_build_saved_objects() {
               { "version": "2.19.1", "panelIndex": "2", "embeddableConfig": {}, "panelRefName": "panel_1",
                 "gridData": { "x": 0,  "y": 15, "w": 20, "h": 15, "i": "2" } },
               { "version": "2.19.1", "panelIndex": "3", "embeddableConfig": {}, "panelRefName": "panel_2",
-                "gridData": { "x": 20, "y": 15, "w": 28, "h": 15, "i": "3" } }
+                "gridData": { "x": 20, "y": 15, "w": 28, "h": 15, "i": "3" } },
+              { "version": "2.19.1", "panelIndex": "4", "embeddableConfig": {}, "panelRefName": "panel_3",
+                "gridData": { "x": 0, "y": 30, "w": 48, "h": 15, "i": "4" } }
             ] | tojson),
           "kibanaSavedObjectMeta": {
             "searchSourceJSON": ({ "query": { "query": "", "language": "kuery" }, "filter": [] } | tojson)
@@ -540,7 +611,8 @@ sos_dc_build_saved_objects() {
         "references": [
           { "name": "panel_0", "type": "visualization", "id": "defsiem-alerts-over-time" },
           { "name": "panel_1", "type": "visualization", "id": "defsiem-rule-levels" },
-          { "name": "panel_2", "type": "visualization", "id": "defsiem-top-rules" }
+          { "name": "panel_2", "type": "visualization", "id": "defsiem-top-rules" },
+          { "name": "panel_3", "type": "visualization", "id": "defsiem-mitre-techniques" }
         ]
       }
     ]' > "${out}"
@@ -558,7 +630,7 @@ sos_dc_push_dashboards() {
     if [[ "${failed}" != "0" ]]; then
         sos_die "Saved-object import reported ${failed} error(s): $(jq -c '[.saved_objects[] | select(.error != null) | {id, error}]' <<<"${SOS_BODY}")"
     fi
-    sos_ok "Imported index pattern '${SOS_INDEX_PATTERN}', 3 visualizations and dashboard 'DefSIEM Overview'."
+    sos_ok "Imported index patterns '${SOS_INDEX_PATTERN}' + '${SOS_EVENTS_PATTERN}', 4 visualizations and dashboard 'DefSIEM Overview'."
 
     jq -n --arg id "${SOS_INDEX_PATTERN_ID}" '{ "changes": { "defaultIndex": $id } }' > "${settings}"
     sos_call POST "${SOS_DASHBOARDS_URL}/api/opensearch-dashboards/settings" "${settings}" "${osd_headers[@]}"
@@ -573,6 +645,7 @@ sos_role_dc() {
     sos_wait_for_cluster
     sos_dc_push_ism_policy
     sos_dc_push_index_template
+    sos_dc_push_events_template
     sos_dc_push_ingest_identity
     if [[ -n "${SOS_DASHBOARDS_URL}" ]]; then
         sos_dc_push_dashboards
@@ -637,24 +710,26 @@ sos_dr_wait_remote_connected() {
 }
 
 sos_dr_start_autofollow() {
-    local body="${SOS_TMP}/autofollow.json" existing
-    sos_call GET "${SOS_URL}/_plugins/_replication/autofollow_stats"
-    existing="$(jq -r --arg n "${SOS_AUTOFOLLOW_NAME}" \
-        '[.autofollow_stats[]? | select(.name == $n)] | length' <<<"${SOS_BODY}")"
-    if [[ "${existing}" != "0" ]]; then
-        sos_ok "Auto-follow rule '${SOS_AUTOFOLLOW_NAME}' already active; leaving it untouched."
-        return 0
-    fi
-
-    jq -n \
-        --arg alias "${SOS_LEADER_ALIAS}" \
-        --arg name "${SOS_AUTOFOLLOW_NAME}" \
-        --arg pattern "${SOS_INDEX_PATTERN}" \
-        --arg role "${SOS_CCR_ROLE}" '
-      { "leader_alias": $alias, "name": $name, "pattern": $pattern,
-        "use_roles": { "leader_cluster_role": $role, "follower_cluster_role": $role } }' > "${body}"
-    sos_call POST "${SOS_URL}/_plugins/_replication/_autofollow" "${body}"
-    sos_ok "Auto-follow rule '${SOS_AUTOFOLLOW_NAME}' created: ${SOS_LEADER_ALIAS}:${SOS_INDEX_PATTERN} -> DR"
+    local body="${SOS_TMP}/autofollow.json" existing name pattern pair
+    for pair in "${SOS_AUTOFOLLOW_NAME}|${SOS_INDEX_PATTERN}" "${SOS_EVENTS_AUTOFOLLOW_NAME}|${SOS_EVENTS_PATTERN}"; do
+        name="${pair%%|*}"
+        pattern="${pair#*|}"
+        sos_call GET "${SOS_URL}/_plugins/_replication/autofollow_stats"
+        existing="$(jq -r --arg n "${name}" '[.autofollow_stats[]? | select(.name == $n)] | length' <<<"${SOS_BODY}")"
+        if [[ "${existing}" != "0" ]]; then
+            sos_ok "Auto-follow rule '${name}' already active; leaving it untouched."
+            continue
+        fi
+        jq -n \
+            --arg alias "${SOS_LEADER_ALIAS}" \
+            --arg name "${name}" \
+            --arg pattern "${pattern}" \
+            --arg role "${SOS_CCR_ROLE}" '
+          { "leader_alias": $alias, "name": $name, "pattern": $pattern,
+            "use_roles": { "leader_cluster_role": $role, "follower_cluster_role": $role } }' > "${body}"
+        sos_call POST "${SOS_URL}/_plugins/_replication/_autofollow" "${body}"
+        sos_ok "Auto-follow rule '${name}' created: ${SOS_LEADER_ALIAS}:${pattern} -> DR"
+    done
 }
 
 sos_role_dr() {
@@ -724,14 +799,16 @@ sos_role_dr_promote() {
     sos_wait_for_cluster
 
     # 1. Stop auto-follow first so no new followers appear mid-promotion.
-    jq -n --arg a "${SOS_LEADER_ALIAS}" --arg n "${SOS_AUTOFOLLOW_NAME}" \
-        '{ "leader_alias": $a, "name": $n }' > "${body}"
-    sos_request DELETE "${SOS_URL}/_plugins/_replication/_autofollow" "${body}" || sos_die "Transport failure deleting auto-follow rule"
-    case "${SOS_STATUS}" in
-        2??) sos_ok "Auto-follow rule '${SOS_AUTOFOLLOW_NAME}' removed." ;;
-        404) sos_warn "Auto-follow rule '${SOS_AUTOFOLLOW_NAME}' not present." ;;
-        *)   sos_die "Could not remove auto-follow rule (HTTP ${SOS_STATUS}): $(sos_trunc "${SOS_BODY}")" ;;
-    esac
+    local rule
+    for rule in "${SOS_AUTOFOLLOW_NAME}" "${SOS_EVENTS_AUTOFOLLOW_NAME}"; do
+        jq -n --arg a "${SOS_LEADER_ALIAS}" --arg n "${rule}" '{ "leader_alias": $a, "name": $n }' > "${body}"
+        sos_request DELETE "${SOS_URL}/_plugins/_replication/_autofollow" "${body}" || sos_die "Transport failure deleting auto-follow rule"
+        case "${SOS_STATUS}" in
+            2??) sos_ok "Auto-follow rule '${rule}' removed." ;;
+            404) sos_warn "Auto-follow rule '${rule}' not present." ;;
+            *)   sos_die "Could not remove auto-follow rule '${rule}' (HTTP ${SOS_STATUS}): $(sos_trunc "${SOS_BODY}")" ;;
+        esac
+    done
 
     # 2. Stop every follower index -> becomes a regular, writable index.
     sos_call GET "${SOS_URL}/_plugins/_replication/follower_stats"

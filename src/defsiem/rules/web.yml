@@ -1,0 +1,92 @@
+# DefSIEM built-in rules: web servers (combined access log)
+- id: DS-WEB-6001
+  name: SQL injection attempt
+  description: Request contains SQL injection patterns.
+  level: 10
+  groups: [web, attack, sqli]
+  mitre: {tactics: [TA0001], techniques: [T1190]}
+  summary: "SQL injection attempt from {source.ip}: {url.original}"
+  match:
+    all:
+      - {field: event.module, equals: web}
+      - field: url.decoded
+        nocase: true
+        regex:
+          - "union(\\s|/\\*.*\\*/)+(all\\s+)?select"
+          - "'\\s*(or|and)\\s+'?\\d+'?\\s*=\\s*'?\\d+"
+          - "(sleep|benchmark|pg_sleep)\\s*\\("
+          - "information_schema"
+          - ";\\s*(drop|insert|update|delete)\\s"
+          - "xp_cmdshell"
+          - "'\\s*--"
+
+- id: DS-WEB-6002
+  name: Path traversal attempt
+  description: Request tries to escape the web root.
+  level: 9
+  groups: [web, attack, traversal]
+  mitre: {tactics: [TA0001, TA0009], techniques: [T1190, T1083]}
+  summary: "Path traversal from {source.ip}: {url.original}"
+  match:
+    all:
+      - {field: event.module, equals: web}
+      - any:
+          - {field: url.decoded, contains: ["../", "..\\"]}
+          - {field: url.decoded, nocase: true, regex: ["/etc/(passwd|shadow)", "(boot|win)\\.ini", "/proc/self/"]}
+
+- id: DS-WEB-6003
+  name: Cross-site scripting attempt
+  description: Request contains script injection patterns.
+  level: 8
+  groups: [web, attack, xss]
+  mitre: {tactics: [TA0001], techniques: [T1189]}
+  summary: "XSS attempt from {source.ip}"
+  match:
+    all:
+      - {field: event.module, equals: web}
+      - {field: url.decoded, nocase: true, regex: ["<script", "javascript:", "on(error|load|mouseover)\\s*=", "<svg[^>]*on\\w+\\s*="]}
+
+- id: DS-WEB-6004
+  name: Web vulnerability scanner
+  description: Request made by a known offensive scanning tool.
+  level: 7
+  groups: [web, reconnaissance, scanner]
+  mitre: {tactics: [TA0043], techniques: [T1595.002]}
+  summary: "Scanner '{user_agent.original}' from {source.ip}"
+  suppress: 30m
+  suppress_by: [source.ip]
+  match:
+    all:
+      - {field: event.module, equals: web}
+      - field: user_agent.original
+        nocase: true
+        contains:
+          - sqlmap
+          - nikto
+          - nmap
+          - masscan
+          - gobuster
+          - dirbuster
+          - wpscan
+          - nuclei
+          - acunetix
+          - nessus
+          - openvas
+          - zgrab
+          - hydra
+          - ffuf
+          - feroxbuster
+
+- id: DS-WEB-6005
+  name: Web content discovery (4xx burst)
+  description: Fifty or more client errors from one source within one minute.
+  level: 8
+  groups: [web, reconnaissance]
+  mitre: {tactics: [TA0043], techniques: [T1595.003]}
+  summary: "Content discovery / forced browsing from {source.ip}"
+  match:
+    all:
+      - {field: event.module, equals: web}
+      - {field: http.response.status_code, gte: 400}
+      - {field: http.response.status_code, lt: 500}
+  threshold: {count: 50, within: 1m, group_by: [source.ip], suppress: 15m}

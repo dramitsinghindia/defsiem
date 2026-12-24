@@ -1,58 +1,44 @@
 # GitLab mirror of .github/workflows (lint/test on every pipeline, release on tags).
-stages: [lint, build, security, test, release]
+stages: [lint, test, build, release]
 
 variables:
   GIT_STRATEGY: clone
 
 lint:
   stage: lint
-  image: docker.io/library/ubuntu:24.04
+  image: docker.io/library/python:3.12-slim-bookworm
   script:
-    - apt-get update -qq && apt-get install -y -qq shellcheck yamllint jq openssl gnupg python3-yaml git
-    - shellcheck -x -S style defsiem_build.sh lib/*.sh tests/*.sh
+    - apt-get update -qq && apt-get install -y -qq shellcheck yamllint jq openssl gnupg git nodejs >/dev/null
+    - shellcheck -x -S style defsiem_build.sh lib/*.sh tests/*.sh packaging/*.sh
     - yamllint -s .
+    - pip install -q pyflakes && python -m pyflakes src tests
+    - node --check src/defsiem/server/console/app.js
+
+test:
+  stage: test
+  image: docker.io/library/python:3.12-slim-bookworm
+  script:
+    - apt-get update -qq && apt-get install -y -qq jq openssl gnupg >/dev/null
+    - pip install -q -e ".[test]"
+    - python -m pytest -o addopts="" -q
     - tests/run_tests.sh
 
-.build_base:
+package:
   stage: build
   rules:
     - if: $CI_COMMIT_TAG =~ /^v/
   script:
-    - sudo -E ./defsiem_build.sh --target "$TARGET"
+    - for t in test wheel offline image sbom sign; do sudo -E ./defsiem_build.sh --target "$t"; done
   artifacts:
     paths: [output/]
     expire_in: 1 week
 
-build_manager:
-  extends: .build_base
-  variables: {TARGET: manager}
-
-build_agents:
-  extends: .build_base
-  variables: {TARGET: agents}
-
-build_windows:
-  extends: .build_base
-  variables: {TARGET: windows}
-
-sbom_sign:
-  stage: security
+e2e:
+  stage: release
   rules:
     - if: $CI_COMMIT_TAG =~ /^v/
   script:
-    - sudo -E ./defsiem_build.sh --target sbom
-    - sudo -E ./defsiem_build.sh --target sign
-  needs: [build_manager, build_agents, build_windows]
-  artifacts:
-    paths: [output/]
-
-integration_test:
-  stage: test
-  rules:
-    - if: $CI_COMMIT_TAG =~ /^v/
-  script:
-    - sudo -E SMOKE_TESTS=1 ./defsiem_build.sh --target smoke
-  needs: [build_manager, build_agents]
+    - sudo -E ./defsiem_build.sh --target smoke
   artifacts:
     when: on_failure
     paths: [output/qa-k8s-diagnostics/]

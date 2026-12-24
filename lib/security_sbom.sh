@@ -1,39 +1,44 @@
 #!/usr/bin/env bash
 # =============================================================================
-# lib/security_sbom.sh - Phase 6: SPDX SBOM (Syft) + vulnerability gate (Grype)
-# Images are pinned in build_settings.conf (SYFT_IMAGE / GRYPE_IMAGE).
-# Reports: output/sbom/<pkg>.spdx.json and output/sbom/<pkg>.grype.json
+# lib/security_sbom.sh - SPDX SBOMs (Syft) + vulnerability gate (Grype)
+# Scans every shipped artifact: each offline installer's wheelhouse and the
+# OCI image. Images are pinned in build_settings.conf (SYFT_IMAGE / GRYPE_IMAGE).
+# Reports: output/sbom/<artifact>.spdx.json and output/sbom/<artifact>.grype.json
 # =============================================================================
-generate_sboms() {
-    if is_step_done "sbom_scan"; then return; fi
-    log_info "Phase 6: Generating SBOMs and running vulnerability scans..."
-
-    local pkg pkg_name rel count=0 failed=()
-    local -a grype_fail=()
-    [[ "${FAIL_ON_CRITICAL_VULN}" -eq 1 ]] && grype_fail=(--fail-on critical)
-
-    while IFS= read -r -d '' pkg; do
-        pkg_name="$(basename "${pkg}")"
-        rel="${pkg#"${OUTPUT_DIR_ABS}"/}"
-        log_info "SBOM: ${pkg_name}"
-        ${CONTAINER_RUNTIME} run --rm -v "${OUTPUT_DIR_ABS}:/output:ro,z" "${SYFT_IMAGE}" \
-            scan "file:/output/${rel}" -o spdx-json > "${OUTPUT_DIR_ABS}/sbom/${pkg_name}.spdx.json"
-        count=$(( count + 1 ))
-
-        if [[ "${RUN_VULN_SCAN}" -eq 1 ]]; then
-            log_info "Grype: ${pkg_name}"
-            if ! ${CONTAINER_RUNTIME} run --rm -v "${OUTPUT_DIR_ABS}/sbom:/sbom:ro,z" "${GRYPE_IMAGE}" \
-                    "sbom:/sbom/${pkg_name}.spdx.json" -o json "${grype_fail[@]}" \
-                    > "${OUTPUT_DIR_ABS}/sbom/${pkg_name}.grype.json"; then
-                failed+=("${pkg_name}")
-            fi
+_sbom_scan() {
+    # _sbom_scan NAME SYFT_SOURCE  (source path is relative to /output in the container)
+    local name="$1" source="$2"
+    log_info "SBOM: ${name}"
+    ${CONTAINER_RUNTIME} run --rm -v "${OUTPUT_DIR_ABS}:/output:ro,z" "${SYFT_IMAGE}" \
+        scan "${source}" -o spdx-json > "${OUTPUT_DIR_ABS}/sbom/${name}.spdx.json"
+    if [[ "${RUN_VULN_SCAN}" -eq 1 ]]; then
+        local -a fail=()
+        [[ "${FAIL_ON_CRITICAL_VULN}" -eq 1 ]] && fail=(--fail-on critical)
+        if ! ${CONTAINER_RUNTIME} run --rm -v "${OUTPUT_DIR_ABS}/sbom:/sbom:ro,z" "${GRYPE_IMAGE}" \
+                "sbom:/sbom/${name}.spdx.json" -o json "${fail[@]}" > "${OUTPUT_DIR_ABS}/sbom/${name}.grype.json"; then
+            SBOM_FAILED+=("${name}")
         fi
-    done < <(find "${OUTPUT_DIR_ABS}" -type f \( -name "*.rpm" -o -name "*.deb" -o -name "*.msi" \) \
-                -not -path "*/qa-k8s-diagnostics/*" -print0 | sort -z)
+    fi
+}
 
-    (( count > 0 )) || log_warn "No packages found to scan under ${OUTPUT_DIR_ABS}."
-    if (( ${#failed[@]} > 0 )); then
-        log_error "Critical vulnerabilities (or scan errors) in: ${failed[*]} (see output/sbom/*.grype.json)"
+generate_sboms() {
+    if is_step_done "sbom_scan"; then return 0; fi
+    log_info "Phase: SBOM generation and vulnerability scanning..."
+    SBOM_FAILED=()
+    local dir archive n=0
+    for dir in "${OUTPUT_DIR_ABS}"/offline/defsiem-*/; do
+        [[ -d "${dir}wheelhouse" ]] || continue
+        _sbom_scan "$(basename "${dir}")" "dir:/output/offline/$(basename "${dir}")/wheelhouse"
+        n=$((n + 1))
+    done
+    for archive in "${OUTPUT_DIR_ABS}"/images/*.oci.tar; do
+        [[ -f "${archive}" ]] || continue
+        _sbom_scan "$(basename "${archive}" .oci.tar)" "oci-archive:/output/images/$(basename "${archive}")"
+        n=$((n + 1))
+    done
+    (( n > 0 )) || log_warn "No offline installers or images found to scan (run --target offline/image first)."
+    if (( ${#SBOM_FAILED[@]} > 0 )); then
+        log_error "Critical vulnerabilities (or scan errors) in: ${SBOM_FAILED[*]} (see output/sbom/*.grype.json)"
     fi
     mark_step_done "sbom_scan"
 }

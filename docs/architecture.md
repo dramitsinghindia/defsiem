@@ -1,102 +1,145 @@
-# DefSIEM Architecture
+# DefSIEM architecture
 
-## 1. Build pipeline
+## 1. Components
+
+| Component | Code | Role |
+|---|---|---|
+| Agent | `src/defsiem/agent/` | Collects on endpoints and delivers over mTLS with an on-disk spool |
+| Server | `src/defsiem/server/` | Listeners, pipeline, detection, store, REST API and console |
+| Decoders | `src/defsiem/decoders/` | Raw text → normalised event |
+| Engine | `src/defsiem/engine/` | Rule compiler and correlation state machine |
+| Rules | `src/defsiem/rules/*.yml` | Built-in detection content (34 rules) |
+| Intel | `src/defsiem/intel.py` | Offline IOC store |
+| Air-gap | `src/defsiem/airgap.py` | Signed bundle create / verify / apply |
+| PKI | `src/defsiem/pki.py` | CA, server and agent certificate issuance |
+| Store | `src/defsiem/store.py` | SQLite (WAL): alerts, triage, cases, agents, users, audit |
+| Outputs | `src/defsiem/outputs.py` | NDJSON files (for Fluent Bit) and direct OpenSearch bulk |
+
+Everything is one Python package with one CLI (`defsiem`) and one container image. The server and agent
+roles are selected by the command.
+
+## 2. Data flow
+
+```mermaid
+sequenceDiagram
+  participant A as Agent
+  participant S as Server (1514/1515)
+  participant P as Pipeline
+  participant E as Engine
+  participant O as Store / outputs
+  A->>S: enroll {token, CSR} (TLS, 1515)
+  S-->>A: agent certificate (CN=agent id, OU=Agents)
+  A->>S: hello (mTLS, 1514)
+  S-->>A: welcome
+  loop every flush interval
+    A->>S: batch {seq, records[]}
+    alt queue has room
+      S->>P: enqueue records (agent identity from certificate)
+      S-->>A: ack {seq}
+      A->>A: delete acked records from spool
+    else queue full
+      S-->>A: busy {retry_after}
+    end
+  end
+  P->>E: decoded event
+  E->>O: alerts (SQLite + alerts.json) and event (events.json)
+```
+
+**Identity is asserted by the server, not by the agent.** The agent ID comes from the verified client
+certificate, and the server stamps `agent.id`, `agent.name` and `agent.ip` onto every event. A revoked
+agent, an unknown certificate, or a certificate replaced by re-enrollment (fingerprint mismatch) is
+refused before any data is read.
+
+**Delivery is at-least-once.** Records stay in the agent's SQLite spool until the server acknowledges
+the batch that carried them. The spool is bounded: when full, it drops the oldest records and counts
+them, so a long outage cannot fill the disk. When an idle agent sees the server close the socket, it
+reconnects immediately, with exponential back-off from 1 s to 60 s.
+
+**Back-pressure instead of loss.** A full server pipeline answers `busy`, and the agent keeps the data
+and retries. Syslog cannot be paced, so overflow there is counted in the `queue_dropped` metric.
+
+## 3. Detection engine
+
+* Rules compile once into closures. Evaluating an event costs one pass over the enabled rules.
+* **Threshold** state is a sliding window per (rule, group key). With `distinct`, it counts unique
+  values (password spraying, port scans) instead of events.
+* **Sequence** state is a small state machine per (rule, group key). Steps can require counts (for
+  example "5 failures, then a success") and the whole chain must finish within its time window.
+* **Suppression** is per entity (`suppress_by`), so one noisy source never mutes another.
+* Correlation keys per rule are capped (100,000), and housekeeping expires stale state every minute.
+  Memory therefore grows with the number of active attackers, not with event volume.
+* Correlation uses **event time** when an event has one, so replaying old logs (`defsiem rules test`)
+  behaves exactly like live traffic.
+* A rule that raises an exception is logged and skipped. It never stops the pipeline.
+
+Rule language reference: [rules.md](rules.md).
+
+## 4. Event and alert schema
+
+Events use ECS-style dotted names. The most important fields:
+
+`@timestamp`, `event.{id,module,dataset,action,outcome,category,original}`, `host.hostname`,
+`source.{ip,port}`, `destination.{ip,port}`, `user.name`, `user.target.name`, `process.{name,pid,command_line}`,
+`file.{path,hash.sha256,...}`, `url.{original,decoded,path}`, `http.*`, `agent.{id,name,ip}`,
+`observer.{ip,site}`, `log.syslog.*`.
+
+An alert wraps the event that triggered it:
+
+```json
+{
+  "@timestamp": "2026-12-24T05:00:08.000+0000", "timestamp": "...", "id": "…", "kind": "alert",
+  "site": "dc", "status": "new",
+  "rule": {"id": "DS-AUTH-1003", "name": "SSH brute force", "level": 10, "severity": "high",
+           "mitre": {"tactics": ["TA0006"], "techniques": ["T1110.001"]}, "summary": "SSH brute force from 203.0.113.50"},
+  "correlation": {"type": "threshold", "group": "203.0.113.50", "count": 8, "span_seconds": 7.0},
+  "agent": {...}, "host": {...}, "source": {...}, "user": {...},
+  "full_log": "<raw line>", "data": {<normalised event>}
+}
+```
+
+Severity is derived from level: 0–3 info, 4–6 low, 7–9 medium, 10–12 high, 13–15 critical.
+
+## 5. Storage tiers
+
+| Tier | Holds | Retention |
+|---|---|---|
+| Server SQLite | Alerts and their triage state, notes, cases, agents, users, audit | `retention.alerts_days` (default 400) |
+| Server NDJSON files | Alerts and events for shipping; rotated by size | Local buffer |
+| OpenSearch DC | `defsiem-alerts-*`, `defsiem-events-*`, daily indices | ISM: hot 180 d → warm → cold 365 d |
+| OpenSearch DR | CCR followers of both index families | Same; promoted on failover |
+
+## 6. Kubernetes reference deployment
 
 ```mermaid
 flowchart LR
-  C[Clone upstream tag] --> R[Protocol-safe rebrand] --> S[Reproducible source tar]
-  S --> B1[RPM EL8/9/10] & B2[DEB 22.04/24.04] & B3[MSI]
-  B1 & B2 & B3 --> SB[Syft SBOM] --> G[Grype gate]
-  G --> SG[Sign + SHA256SUMS + SLSA v1] --> E2E[kind/Podman geo-HA E2E]
+  subgraph dc["namespace defsiem-dc"]
+    AG[defsiem-agent] -- "1514 mTLS" --> S[defsiem-server]
+    S --- V[(emptyDir /var/defsiem/logs)] --- FB[fluent-bit sidecar]
+    FB --> O1[(opensearch-dc ×3)]
+    D[Dashboards] --> O1
+  end
+  subgraph dr["namespace defsiem-dr"]
+    O2[(opensearch-dr ×3)]
+  end
+  O1 == "CCR mTLS 9300" ==> O2
+  U[Analysts] -- "NodePort 30443" --> S
+  T[Tools] -- "NodePort 30920" --> O1
 ```
 
-| Phase | Module | Checkpoint |
-|---|---|---|
-| 2 Clone | `defsiem_build.sh` | `cloned` |
-| 3 Rebrand | `lib/rebrand.sh` | `rebranded` |
-| 4 Source archive | `defsiem_build.sh` | `source_archived` |
-| 5 Packages | `lib/container_rpm.sh`, `lib/container_deb.sh`, `lib/container_windows.sh` | `rpm_<os>_<type>`, `deb_<os>`, `windows_msi` |
-| 6 SBOM / scan | `lib/security_sbom.sh` | `sbom_scan` |
-| 7 Sign / provenance | `lib/signing.sh` | `signing` |
-| 8 E2E | `lib/qa_tests.sh` | `qa_integration` |
+The server and agent pods run as UID 10001 with read-only root filesystems, no Linux capabilities, the
+seccomp `RuntimeDefault` profile, and no service-account token. A NetworkPolicy limits the agent and
+enrollment ports to the DefSIEM namespaces.
 
-Checkpoints live in `defsiem_build/.build_state/`. A change to `build_settings.conf` (SHA-256 drift
-detection) invalidates them. `flock` prevents two concurrent runs on one workspace.
+OpenSearch specifics (mTLS trust model, ISM tiers, CCR bandwidth guardrails) are described in
+[operations.md](operations.md).
 
-**Reproducibility:** the source archive is created with a fixed `SOURCE_DATE_EPOCH`, sorted entries,
-normalised ownership and no VCS metadata, so identical inputs give an identical `sha256`.
+## 7. Trust boundaries
 
-## 2. Data platform
-
-### Topology
-
-| Site | Namespace | Nodes | Tiers (`node.attr.temp`) | Exposure |
-|---|---|---|---|---|
-| DC (primary) | `defsiem-dc` | 3 | `-0` hot, `-1` warm, `-2` cold | REST NodePort `30920`, Dashboards NodePort `30561` |
-| DR (follower) | `defsiem-dr` | 3 | same layout | headless Service only |
-
-Each StatefulSet clamps the heap (`-Xms512m -Xmx512m`) and sets `bootstrap.memory_lock=true`. The
-container starts as root only to raise `RLIMIT_MEMLOCK`, then drops to UID 1000. The production overlay
-(`deploy/k8s/overlays/production/`) raises this to an 8g heap, 16Gi memory and 500Gi storage.
-
-### Trust model (mTLS)
-
-* One Root CA signs all certificates. Node certificates carry `serverAuth`+`clientAuth` and SANs for
-  every Service and pod FQDN.
-* Transport (9300) accepts only peers whose DN matches
-  `plugins.security.nodes_dn: CN=opensearch-*,OU=Nodes,O=DefSIEM,L=QA,C=US`. This is what authorises DR
-  nodes to open CCR connections to DC.
-* The Dashboards certificate uses `OU=Dashboards`, so it can never join the transport layer.
-* Hostname verification is disabled on transport because sniffed CCR connections use pod IPs. Identity
-  is still enforced cryptographically through the CA plus the DN allowlist.
-* NetworkPolicies allow 9300 only from OpenSearch pods in the two site namespaces.
-
-### Ingestion
-
-The Manager writes `/var/defsiem/logs/alerts/alerts.json` into an `emptyDir` it shares with a
-**Fluent Bit sidecar**. Sidecar properties:
-
-* read-only root filesystem, every capability dropped except `DAC_READ_SEARCH`;
-* tail position database and filesystem buffering, so restarts don't lose or duplicate alerts;
-* deterministic document IDs (`Generate_ID`), so retries are idempotent;
-* writes as `defsiem-ingest`, a role allowed only to create and index into `defsiem-alerts-*`.
-
-### Lifecycle (ISM `defsiem-alerts-lifecycle`)
-
-Indices are daily (`defsiem-alerts-YYYY.MM.DD`), so an index's age equals its data age.
-
-| State | Entered at | Actions |
-|---|---|---|
-| hot | creation | allocate `temp=hot` |
-| warm | **180d** (6 months; ISM only supports d/h/m/s units) | read-only, replicas → N, allocate `temp=warm`, force-merge to 1 segment |
-| cold | 365d | allocate `temp=cold` |
-
-### Cross-cluster replication
-
-* The DR registers DC as remote alias `dc-leader` in `sniff` mode, with `transport.compress=true`.
-* An auto-follow rule replicates every new `defsiem-alerts-*` index.
-* WAN guardrails:
-
-  | Setting | Value |
-  |---|---|
-  | `indices.recovery.max_bytes_per_sec` | 20mb |
-  | CCR recovery `chunk_size` | 4mb |
-  | `max_concurrent_file_chunks` | 2 |
-  | `ops_batch_size` | 20000 |
-  | `concurrent_readers_per_shard` | 1 |
-
-  Network-level QoS remains the hard ceiling.
-
-## 3. Repository layout
-
-```
-defsiem_build.sh            orchestrator (targets, checkpoints, lock)
-build_settings.conf         configuration (no secrets)
-lib/                        build, scan, sign, OpenSearch setup, E2E modules
-deploy/k8s/{dc,dr,defsiem}  Kustomize bases
-deploy/k8s/overlays/        production sizing
-deploy/k8s/images/          Manager/Agent QA image definitions
-tests/                      hermetic tests + architecture-conformance checks
-.github/workflows/          CI (every push) and Release (tags)
-docs/                       architecture and operations
-```
+| Boundary | Control |
+|---|---|
+| Endpoint → server | mTLS; CA-pinned on both sides; per-agent certificate; revocation; server-side identity stamping |
+| Enrollment | TLS with a pinned CA; hashed, expiring, use-limited tokens; failed attempts are rate-limited per source and audited |
+| Analyst → console | HTTPS; scrypt password hashes with a password policy; short-lived HS256 JWT; RBAC on every route; audit log; strict CSP; no third-party assets |
+| Content updates | Ed25519 signature over the manifest; per-file SHA-256; no unlisted or unsafe members; monotonic sequence; rules are compiled before anything is installed; atomic directory swap |
+| Server → OpenSearch | TLS with a pinned CA; the least-privilege `defsiem-ingest` user can only create and write DefSIEM indices |
+| DC ↔ DR | OpenSearch transport mTLS, shared CA, node-DN allowlist |

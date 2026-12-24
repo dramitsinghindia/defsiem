@@ -24,3 +24,8 @@ nodes:
         hostPort: 30561
         listenAddress: "127.0.0.1"
         protocol: TCP
+      # DefSIEM console + REST API (NodePort Service defsiem-console)
+      - containerPort: 30443
+        hostPort: 30443
+        listenAddress: "127.0.0.1"
+        protocol: TCP

@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DefSIEM Console</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <section id="login" class="login" hidden>
+    <form id="login-form" class="login-card" autocomplete="off">
+      <div class="brand"><span class="mark">◆</span> DefSIEM</div>
+      <p class="muted">Security operations console</p>
+      <label>Username <input name="username" required autofocus></label>
+      <label>Password <input name="password" type="password" required></label>
+      <button type="submit" class="primary">Sign in</button>
+      <p id="login-error" class="error" role="alert"></p>
+    </form>
+  </section>
+
+  <div id="app" class="app" hidden>
+    <header class="topbar">
+      <div class="brand"><span class="mark">◆</span> DefSIEM <span id="site" class="pill"></span></div>
+      <nav id="nav">
+        <a data-view="overview">Overview</a>
+        <a data-view="alerts">Alerts</a>
+        <a data-view="cases">Cases</a>
+        <a data-view="agents">Agents</a>
+        <a data-view="rules">Detection</a>
+        <a data-view="admin" data-role="admin">Administration</a>
+      </nav>
+      <div class="who"><span id="who"></span> <button id="logout" class="ghost">Sign out</button></div>
+    </header>
+    <main id="view"></main>
+  </div>
+
+  <aside id="drawer" class="drawer" hidden>
+    <div class="drawer-head"><h2 id="drawer-title"></h2><button id="drawer-close" class="ghost" aria-label="Close">✕</button></div>
+    <div id="drawer-body"></div>
+  </aside>
+  <div id="toast" class="toast" role="status" hidden></div>
+  <script src="app.js"></script>
+</body>
+</html>

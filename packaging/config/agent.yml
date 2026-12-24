@@ -1,0 +1,36 @@
+# DefSIEM agent configuration (/etc/defsiem/agent.yml)
+# Enroll once:  DEFSIEM_ENROLLMENT_TOKEN=... defsiem agent enroll -c /etc/defsiem/agent.yml
+server: siem.example.internal:1514
+enrollment: siem.example.internal:1515
+ca_cert: /etc/defsiem/ca.pem          # copy of the server CA, distributed with the installer
+state_dir: /var/lib/defsiem-agent
+collect:
+  files:
+    - {path: /var/log/secure, format: syslog, dataset: linux.auth}     # RHEL family
+    - {path: /var/log/auth.log, format: syslog, dataset: linux.auth}   # Debian/Ubuntu
+    - {path: /var/log/nginx/access.log, format: web, dataset: web.access}
+  journald:
+    enabled: false
+    units: []
+  fim:
+    enabled: true
+    interval_seconds: 300
+    paths:
+      - /etc/passwd
+      - /etc/shadow
+      - /etc/group
+      - /etc/sudoers
+      - /etc/sudoers.d
+      - /etc/ssh/sshd_config
+      - /etc/cron.d
+      - /etc/crontab
+      - /etc/systemd/system
+      - /root/.ssh/authorized_keys
+  inventory:
+    enabled: true
+    interval_seconds: 3600
+batch:
+  max_events: 500
+  flush_seconds: 2
+spool:
+  max_events: 1000000

@@ -14,3 +14,9 @@ defsiem_build/
 *.pfx
 *.p12
 keys/
+*.egg-info/
+__pycache__/
+*.pyc
+.pytest_cache/
+dist/
+build/

@@ -1,0 +1,38 @@
+[Unit]
+Description=DefSIEM endpoint agent
+Documentation=https://github.com/dramitsinghindia/defsiem
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=defsiem
+Group=defsiem
+# Read protected logs (e.g. /var/log/secure) and FIM targets (e.g. /etc/shadow)
+# without being root and without any write privilege.
+AmbientCapabilities=CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+SupplementaryGroups=systemd-journal adm
+EnvironmentFile=-/etc/defsiem/agent.env
+ExecStart=/opt/defsiem/bin/defsiem agent run -c /etc/defsiem/agent.yml
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+UMask=0077
+ReadWritePaths=/var/lib/defsiem-agent
+
+[Install]
+WantedBy=multi-user.target

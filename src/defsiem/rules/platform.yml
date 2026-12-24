@@ -1,0 +1,24 @@
+# DefSIEM built-in rules: platform self-protection
+- id: DS-SYS-8001
+  name: DefSIEM agent stopped
+  description: An agent reported that it is shutting down; attackers stop security tooling to blind defenders.
+  level: 7
+  groups: [defense_evasion, defsiem]
+  mitre: {tactics: [TA0005], techniques: [T1562.001]}
+  summary: "DefSIEM agent on {host.hostname} stopped"
+  match:
+    all:
+      - {field: event.module, equals: defsiem}
+      - {field: event.action, equals: agent_stopped}
+
+- id: DS-SYS-8002
+  name: Monitored log file truncated
+  description: The agent detected that a monitored log shrank - a sign of log tampering.
+  level: 10
+  groups: [defense_evasion, defsiem]
+  mitre: {tactics: [TA0005], techniques: [T1070.002]}
+  summary: "Log {file.path} truncated on {host.hostname}"
+  match:
+    all:
+      - {field: event.module, equals: defsiem}
+      - {field: event.action, equals: log_truncated}

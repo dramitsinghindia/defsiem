@@ -1,0 +1,166 @@
+# =============================================================================
+# DefSIEM server configuration + Fluent Bit sidecar configuration (site DC)
+# =============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: defsiem-server-config
+  namespace: defsiem-dc
+  labels:
+    app.kubernetes.io/name: defsiem-server
+data:
+  server.yml: |
+    site: dc
+    data_dir: /var/lib/defsiem
+    listen:
+      agents: 0.0.0.0:1514
+      enrollment: 0.0.0.0:1515
+      api: 0.0.0.0:8443
+      syslog_udp: 0.0.0.0:5514
+      syslog_tcp: 0.0.0.0:5514
+    tls:
+      # Issued by `defsiem pki init` and injected as Secret defsiem-pki.
+      ca_cert: /etc/defsiem/pki/ca.pem
+      ca_key: /etc/defsiem/pki/ca-key.pem
+      server_cert: /etc/defsiem/pki/server.pem
+      server_key: /etc/defsiem/pki/server-key.pem
+    rules:
+      builtin: true
+      dirs: [/var/lib/defsiem/rules]
+    outputs:
+      file:
+        # Shared emptyDir: the Fluent Bit sidecar ships these to OpenSearch DC.
+        enabled: true
+        alerts_path: /var/defsiem/logs/alerts/alerts.json
+        events_path: /var/defsiem/logs/events/events.json
+        write_events: true
+        max_bytes: 104857600
+        backups: 3
+      opensearch:
+        enabled: false
+    bundles:
+      trust_keys: []
+    bootstrap:
+      admin_password_env: DEFSIEM_ADMIN_PASSWORD
+      enrollment_token_env: DEFSIEM_ENROLLMENT_TOKEN
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: defsiem-fluent-bit
+  namespace: defsiem-dc
+  labels:
+    app.kubernetes.io/name: defsiem-server
+    app.kubernetes.io/component: log-shipper
+data:
+  fluent-bit.conf: |
+    [SERVICE]
+        Flush                     2
+        Grace                     10
+        Log_Level                 info
+        Parsers_File              /fluent-bit/etc/defsiem/parsers.conf
+        HTTP_Server               On
+        HTTP_Listen               0.0.0.0
+        HTTP_Port                 2020
+        Health_Check              On
+        storage.path              /fluent-bit/state/buffer
+        storage.sync              normal
+        storage.checksum          On
+        storage.backlog.mem_limit 16M
+
+    [INPUT]
+        Name              tail
+        Tag               defsiem.alerts
+        Path              /var/defsiem/logs/alerts/alerts.json
+        Parser            defsiem_alert
+        DB                /fluent-bit/state/alerts.db
+        DB.locking        true
+        Read_from_Head    true
+        Refresh_Interval  5
+        Rotate_Wait       30
+        Buffer_Chunk_Size 256KB
+        Buffer_Max_Size   8MB
+        Skip_Long_Lines   On
+        Mem_Buf_Limit     64MB
+        storage.type      filesystem
+
+    [INPUT]
+        Name              tail
+        Tag               defsiem.events
+        Path              /var/defsiem/logs/events/events.json
+        Parser            defsiem_event
+        DB                /fluent-bit/state/events.db
+        DB.locking        true
+        Read_from_Head    true
+        Refresh_Interval  5
+        Rotate_Wait       30
+        Buffer_Chunk_Size 256KB
+        Buffer_Max_Size   8MB
+        Skip_Long_Lines   On
+        Mem_Buf_Limit     128MB
+        storage.type      filesystem
+
+    [FILTER]
+        Name    record_modifier
+        Match   defsiem.*
+        Record  defsiem_site dc
+
+    # Time_Key is NOT @timestamp: the record already carries @timestamp and a
+    # duplicate key would make OpenSearch reject the document.
+    [OUTPUT]
+        Name                     opensearch
+        Match                    defsiem.alerts
+        Host                     ${OPENSEARCH_HOST}
+        Port                     9200
+        HTTP_User                ${OPENSEARCH_USER}
+        HTTP_Passwd              ${OPENSEARCH_PASSWORD}
+        tls                      On
+        tls.verify               On
+        tls.ca_file              /fluent-bit/certs/ca.pem
+        Logstash_Format          On
+        Logstash_Prefix          defsiem-alerts
+        Logstash_DateFormat      %Y.%m.%d
+        Time_Key                 ingest_time
+        Id_Key                   id
+        Suppress_Type_Name       On
+        Replace_Dots             Off
+        Trace_Error              On
+        Buffer_Size              False
+        Retry_Limit              no_limits
+        storage.total_limit_size 512M
+
+    [OUTPUT]
+        Name                     opensearch
+        Match                    defsiem.events
+        Host                     ${OPENSEARCH_HOST}
+        Port                     9200
+        HTTP_User                ${OPENSEARCH_USER}
+        HTTP_Passwd              ${OPENSEARCH_PASSWORD}
+        tls                      On
+        tls.verify               On
+        tls.ca_file              /fluent-bit/certs/ca.pem
+        Logstash_Format          On
+        Logstash_Prefix          defsiem-events
+        Logstash_DateFormat      %Y.%m.%d
+        Time_Key                 ingest_time
+        Generate_ID              On
+        Suppress_Type_Name       On
+        Replace_Dots             Off
+        Buffer_Size              False
+        Retry_Limit              no_limits
+        storage.total_limit_size 1G
+
+  parsers.conf: |
+    [PARSER]
+        Name        defsiem_alert
+        Format      json
+        Time_Key    timestamp
+        Time_Format %Y-%m-%dT%H:%M:%S.%L%z
+        Time_Keep   On
+
+    [PARSER]
+        Name        defsiem_event
+        Format      json
+        Time_Key    @timestamp
+        Time_Format %Y-%m-%dT%H:%M:%S.%L%z
+        Time_Keep   On
