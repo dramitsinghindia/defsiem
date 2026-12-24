@@ -109,8 +109,8 @@ try {
     (Get-Service DefSIEMAgent).WaitForStatus("Stopped", "00:00:30")
     Wait-Until { (Get-AlertCount "DS-SYS-8001") -ge 1 } "DS-SYS-8001 agent stopped"
 
-    Invoke-Defsiem @("server", "alerts", "-c", $cfg, "-q", "") | Write-Host
-    Write-Host "Windows E2E passed."
+    $summary = (Invoke-Defsiem @("server", "alerts", "-c", $cfg, "--limit", "40")) -replace "`r?`n", "%0A"
+    Write-Host "::notice title=Windows E2E passed - alerts raised by DefSIEM::$summary"
 }
 catch {
     Write-Host "::error title=E2E failure::$($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"

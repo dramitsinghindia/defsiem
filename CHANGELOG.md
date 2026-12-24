@@ -6,6 +6,35 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-24
+
+### Added
+- **Windows agent**: Windows Event Log collection (Security, System, PowerShell/Operational, Sysmon,
+  Defender; configurable channels and event-ID filters) via wevtapi with per-channel `EventRecordID`
+  bookmarks that advance only after events are spooled; automatic bookmark reset on recreated logs;
+  missing/inaccessible channels disabled with a clear reason.
+- **Native Windows service** (`defsiem agent service-run`, advapi32 via ctypes): SCM start/stop/shutdown,
+  graceful stop reported to the server, rotating JSON log, one-time token consumed and deleted.
+- **Windows decoder** (server-side): Security 4624/4625/4634/4647/4648/4672/4688/4697/4698/4719/4720-4726/
+  4728/4732/4740/4756/4768/4769/4771/4776/1102, System 7045/104, Sysmon 1/3/11/22, PowerShell 4104,
+  Defender 1116/1117/5001 -> ECS-style fields; DTD-free XML parsing.
+- **23 Windows detection rules** (`DS-WIN-*`) incl. brute force, password spraying, Kerberoasting,
+  privileged group changes, log clearing, suspicious services, PowerShell abuse, credential dumping,
+  Office-spawned shells, LOLBins and shadow-copy deletion.
+- **Windows package**: self-contained `defsiem-agent-<v>-windows-amd64.zip` (embedded CPython, binary
+  wheels only) and `install.ps1` (integrity check, virtual service account in Event Log Readers,
+  restrictive ProgramData ACL, restart-on-failure, uninstall/purge).
+- `defsiem server alerts` CLI; Windows CI job running pytest with the real Event Log API, PSScriptAnalyzer
+  and a service E2E with real 4625/7045 events; Windows package in the release pipeline.
+- docs/windows.md (collection, rules, audit policy, install, operations).
+
+### Fixed
+- Admin CLI commands (`server agents`, `server token`, ...) reset the live server's agent connection
+  state in the shared database; connection state is now owned by the running server only.
+- Revocation performed out-of-band (CLI) is now enforced on a live agent session at its next batch.
+- Artifact collection for signing aborted under `set -e` when an artifact directory was absent.
+
+
 ## [1.0.0] - 2026-12-24
 
 DefSIEM becomes an original, self-contained SIEM for closed and air-gapped networks. The previous

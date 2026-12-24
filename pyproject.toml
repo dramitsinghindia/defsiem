@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "defsiem"
-version = "1.0.0"
+version = "1.1.0"
 description = "DefSIEM - security information and event management for closed and air-gapped networks"
 readme = "README.md"
 license = { text = "AGPL-3.0-only" }

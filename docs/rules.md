@@ -108,5 +108,6 @@ bundle, and the running rule set is left untouched.
 | Web | SQL injection, path traversal, XSS, scanners, content discovery |
 | Threat intel | source IP, destination IP, domain, file hash |
 | Platform | agent stopped, monitored log truncated |
+| Windows (23) | see [windows.md](windows.md#detection-content) |
 
 List them with `defsiem rules validate`, or in the console under **Detection**.
