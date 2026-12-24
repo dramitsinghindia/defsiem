@@ -156,7 +156,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mapfile -t files < <(find output -maxdepth 2 -type f \( -name '*.whl' -o -name 'defsiem-*.tar.gz' -o -name 'defsiem-agent-*.zip' \
-                                 -o -name '*.oci.tar' -o -name '*.asc' -o -name 'SHA256SUMS' -o -name '*.spdx.json' \
+                                 -o -name '*.oci.tar' -o -name '*.asc' -o -name 'SHA256SUMS' -o -name '*.spdx.json' -o -name '*.grype.json' \
                                  -o -name 'slsa-provenance.json' \))
           pre=()
           [[ "${GITHUB_REF_NAME}" == *-* ]] && pre=(--prerelease)

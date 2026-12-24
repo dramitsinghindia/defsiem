@@ -18,7 +18,7 @@ _sign_collect_artifacts() {
         find "${OUTPUT_DIR_ABS}/offline" -maxdepth 1 -type f -name '*.tar.gz' -print0 2>/dev/null || true
         find "${OUTPUT_DIR_ABS}/images" -maxdepth 1 -type f -name '*.oci.tar' -print0 2>/dev/null || true
         find "${OUTPUT_DIR_ABS}/windows" -maxdepth 1 -type f -name 'defsiem-agent-*.zip' -print0 2>/dev/null || true
-        find "${OUTPUT_DIR_ABS}/sbom" -maxdepth 1 -type f -name '*.spdx.json' -print0 2>/dev/null || true
+        find "${OUTPUT_DIR_ABS}/sbom" -maxdepth 1 -type f \( -name '*.spdx.json' -o -name '*.grype.json' \) -print0 2>/dev/null || true
     } | sort -z
 }
 

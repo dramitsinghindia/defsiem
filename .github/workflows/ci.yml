@@ -130,6 +130,29 @@ jobs:
           test "$(sudo podman run --rm --entrypoint id "defsiem:${v}" -u)" = "10001"
           sudo podman run --rm "defsiem:${v}" rules validate | tail -1
 
+  supply-chain:
+    name: Offline installers, SBOM and vulnerability gate
+    if: startsWith(github.ref, 'refs/heads/feature/') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Prerequisites
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq podman jq
+      - name: wheel, offline installers, image, SBOM + gate
+        run: for t in wheel offline image sbom; do sudo -E ./defsiem_build.sh --target "$t"; done
+      - name: Report
+        run: |
+          for f in output/sbom/*.spdx.json; do
+            n="$(jq '[.packages[] | select(.SPDXID | startswith("SPDXRef-DocumentRoot") | not)] | length' "$f")"
+            g="${f%.spdx.json}.grype.json"
+            c="$(jq '[.matches[] | select(.vulnerability.severity == "Critical")] | length' "$g")"
+            h="$(jq '[.matches[] | select(.vulnerability.severity == "High")] | length' "$g")"
+            line="$(basename "$f" .spdx.json): ${n} packages, ${c} critical, ${h} high"
+            echo "$line"
+            echo "::notice title=SBOM::${line}"
+          done
+
   k8s-e2e:
     name: Geo-HA E2E (kind on Podman)
     # Heavy (~6 JVMs): runs on feature branches and manual runs; releases run it again.

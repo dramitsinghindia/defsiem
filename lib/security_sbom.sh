@@ -40,9 +40,35 @@ generate_sboms() {
     local dir archive n=0
     for dir in "${OUTPUT_DIR_ABS}"/offline/defsiem-*/; do
         [[ -d "${dir}wheelhouse" ]] || continue
-        _sbom_scan "$(basename "${dir}")" "dir:/output/offline/$(basename "${dir}")/wheelhouse"
+        local name scan
+        name="$(basename "${dir}")"
+        scan="${OUTPUT_DIR_ABS}/sbom/.scan/${name}"
+        # Syft does not catalog loose *.whl files; unpack each wheel's .dist-info metadata so
+        # every shipped Python package (name, version, licence) is inventoried and scanned.
+        rm -rf "${scan}"
+        mkdir -p "${scan}"
+        ${CONTAINER_RUNTIME} run --rm -v "${dir}wheelhouse:/wheelhouse:ro,z" -v "${scan}:/scan:z" \
+            "${PYTHON_BUILD_IMAGE}" python -I -c '
+import pathlib, zipfile
+keep = {"METADATA", "RECORD", "WHEEL", "top_level.txt"}
+for whl in sorted(pathlib.Path("/wheelhouse").glob("*.whl")):
+    with zipfile.ZipFile(whl) as z:
+        for n in z.namelist():
+            parts = n.split("/")
+            if len(parts) >= 2 and parts[0].endswith(".dist-info") and (parts[-1] in keep or "licen" in n.lower()):
+                z.extract(n, "/scan")
+'
+        _sbom_scan "${name}" "dir:/output/sbom/.scan/${name}"
+        local count
+        # SPDX "packages" = one document-root entry + every catalogued package
+        count="$(jq '[.packages[] | select(.SPDXID | startswith("SPDXRef-DocumentRoot") | not)] | length' \
+                    "${OUTPUT_DIR_ABS}/sbom/${name}.spdx.json" 2>/dev/null || echo 0)"
+        local wheels
+        wheels="$(find "${dir}wheelhouse" -maxdepth 1 -name '*.whl' | wc -l)"
+        (( count >= wheels )) || log_error "SBOM for ${name} lists ${count} package(s) but the installer ships ${wheels} wheel(s)"
         n=$((n + 1))
     done
+    rm -rf "${OUTPUT_DIR_ABS}/sbom/.scan"
     for archive in "${OUTPUT_DIR_ABS}"/images/*.oci.tar; do
         [[ -f "${archive}" ]] || continue
         _sbom_scan "$(basename "${archive}" .oci.tar)" "oci-archive:/output/images/$(basename "${archive}")"
