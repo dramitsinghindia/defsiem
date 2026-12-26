@@ -10,9 +10,11 @@ listen:
   api: 0.0.0.0:8443             # HTTPS console + REST API
   syslog_udp: 0.0.0.0:514       # network devices (set to "" to disable)
   syslog_tcp: 0.0.0.0:514
+  syslog_tls: ""                 # 0.0.0.0:6514 to receive encrypted syslog, e.g. from Kavach EDR
 tls:
   # Created on first start under <data_dir>/pki if absent. Point these at
   # certificates from your organisation's PKI to use them instead.
+  # syslog_cert / syslog_key: a separate certificate for syslog_tls, e.g. from Kavach's CA
   server_sans: [siem.example.internal, localhost, 127.0.0.1]
 rules:
   builtin: true

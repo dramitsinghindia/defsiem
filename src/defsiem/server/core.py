@@ -4,6 +4,7 @@ Listeners (all asyncio, one process):
   * 1514/tcp  agent channel - mutual TLS, newline-delimited JSON, acknowledged batches
   * 1515/tcp  enrollment    - TLS; one-time token + CSR -> signed agent certificate
   * 5514/udp+tcp syslog     - network devices (RFC 3164 / 5424, octet-counted or LF framed)
+  * 6514/tcp     syslog TLS - the same, encrypted (RFC 5425); Kavach EDR forwards alerts this way. Off by default
   * 8443/tcp  REST API + web console (HTTPS, JWT, RBAC)
 
 Pipeline: listener -> bounded queue -> decode -> detection engine -> store + outputs.
@@ -114,10 +115,11 @@ class DefSIEMServer:
         return self.intel.stats()
 
     # ------------------------------------------------------------------- TLS
-    def ssl_context(self, client_auth: bool) -> ssl.SSLContext:
+    def ssl_context(self, client_auth: bool, name: str = "server") -> ssl.SSLContext:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        ctx.load_cert_chain(self.cfg["tls"]["server_cert"], self.cfg["tls"]["server_key"])
+        tls = self.cfg["tls"]
+        ctx.load_cert_chain(tls.get(f"{name}_cert") or tls["server_cert"], tls.get(f"{name}_key") or tls["server_key"])
         if client_auth:
             ctx.verify_mode = ssl.CERT_REQUIRED
             ctx.load_verify_locations(self.cfg["tls"]["ca_cert"])
@@ -380,8 +382,8 @@ class DefSIEMServer:
                     text = rest
                 if text and self.submit(("raw", text, ctx)):
                     self.metrics["events_received_syslog"] += 1
-        except (ConnectionError, asyncio.LimitOverrunError, asyncio.IncompleteReadError):
-            pass
+        except (ConnectionError, ValueError, ssl.SSLError, asyncio.LimitOverrunError, asyncio.IncompleteReadError):
+            pass  # ValueError: a line longer than MAX_LINE
         finally:
             with contextlib.suppress(Exception):
                 writer.close()
@@ -523,6 +525,11 @@ class DefSIEMServer:
                                                                    local_addr=(host, port))
                 self._servers.append(transport)
                 log.info("syslog udp on %s:%d", host, port)
+            if listen.get("syslog_tls"):
+                host, port = split_hostport(listen["syslog_tls"])
+                self._servers.append(await asyncio.start_server(self.handle_syslog_tcp, host, port,
+                                                                ssl=self.ssl_context(False, "syslog"), limit=MAX_LINE))
+                log.info("syslog tls on %s:%d", host, port)
         except Exception:
             for srv in self._servers:
                 with contextlib.suppress(Exception):

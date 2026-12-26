@@ -14,6 +14,7 @@ Rule format (YAML, one rule per document or a list of rules)::
         - {field: event.module, equals: sshd}
         - {field: event.action, in: [password_failed, invalid_user]}
     threshold: {count: 8, within: 2m, group_by: [source.ip], suppress: 10m}
+    mitre_from_event: true            # optional: use the event's threat.technique.id when it has one
     # add `distinct: user.name` to count unique values instead of events
 
 Correlation alternatives to ``threshold``::
@@ -219,6 +220,7 @@ class Rule:
     summary: str = ""
     groups: List[str] = field(default_factory=list)
     mitre: Dict[str, List[str]] = field(default_factory=dict)
+    mitre_from_event: bool = False
     matcher: Optional[Matcher] = None
     threshold: Optional[Dict[str, Any]] = None
     sequence: Optional[Dict[str, Any]] = None
@@ -276,7 +278,7 @@ def _compile_rule(doc: Dict[str, Any], intel: IntelStore, source: str = "") -> R
     if not _ID_RE.match(rid):
         raise RuleError(f"{where}: 'id' must match {_ID_RE.pattern}")
     known = {"id", "name", "description", "level", "summary", "groups", "mitre", "match", "threshold",
-             "sequence", "suppress", "suppress_by", "enabled", "references", "author", "falsepositives"}
+             "sequence", "suppress", "suppress_by", "enabled", "mitre_from_event", "references", "author", "falsepositives"}
     unknown = set(doc) - known
     if unknown:
         raise RuleError(f"{where}: unknown keys {_keys(unknown)}")
@@ -298,7 +300,8 @@ def _compile_rule(doc: Dict[str, Any], intel: IntelStore, source: str = "") -> R
                        "techniques": [str(t) for t in _as_list(mitre.get("techniques") or [])]},
                 suppress=parse_duration(doc["suppress"]) if doc.get("suppress") else 0.0,
                 suppress_by=[str(f) for f in _as_list(doc.get("suppress_by") or [])],
-                enabled=bool(doc.get("enabled", True)), source=source, raw=doc)
+                enabled=bool(doc.get("enabled", True)), source=source, raw=doc,
+                mitre_from_event=doc.get("mitre_from_event") is True)
     if "sequence" in doc:
         seq = doc["sequence"] or {}
         if not isinstance(seq, dict):

@@ -16,10 +16,10 @@ no external assets, and rules, threat intelligence and software updates cross th
 
 | Area | What DefSIEM does |
 |---|---|
-| **Collection** | Endpoint agent for **Linux and Windows**: log files (rotation- and truncation-aware), journald, **Windows Event Log** (Security, System, PowerShell, Sysmon, Defender) with crash-safe bookmarks, file integrity monitoring, host inventory. Windows agent runs as a native service under a least-privilege virtual account. Syslog receiver (RFC 3164/5424, UDP/TCP) for firewalls, switches and appliances. |
+| **Collection** | Endpoint agent for **Linux and Windows**: log files (rotation- and truncation-aware), journald, **Windows Event Log** (Security, System, PowerShell, Sysmon, Defender) with crash-safe bookmarks, file integrity monitoring, host inventory. Windows agent runs as a native service under a least-privilege virtual account. Syslog receiver (RFC 3164/5424, UDP/TCP/TLS) for firewalls, switches, appliances and Kavach EDR. |
 | **Transport** | Agent ↔ server over **mutual TLS** with per-agent certificates. Agents enroll with one-time tokens; private keys never leave the endpoint. On-disk spool gives at-least-once delivery through outages, and the server applies back-pressure. Agents can be revoked instantly. |
 | **Normalisation** | Decoders for Windows events (logons, Kerberos/NTLM, process creation, account/group changes, services, tasks, log clearing, Sysmon, PowerShell, Defender), sshd, PAM, sudo, su, account management, netfilter/iptables, web access logs, JSON and key=value appliance logs → ECS-style fields (`source.ip`, `user.name`, `event.action`…). |
-| **Detection** | YAML rule language with nested `all`/`any`/`not` conditions; 14 operators (regex, CIDR, numeric, IOC…); **threshold**, **distinct-count** and **ordered-sequence** correlation; per-entity suppression; severity levels and MITRE ATT&CK mapping. **57 built-in rules**: 34 cross-platform/Linux and 23 Windows (brute force, password spraying, Kerberoasting, compromise after brute force, privilege escalation, persistence, credential dumping, suspicious PowerShell, LOLBins, ransomware precursors, log clearing, FIM, port scans, web attacks, boundary breaches, threat intel, agent tampering). |
+| **Detection** | YAML rule language with nested `all`/`any`/`not` conditions; 14 operators (regex, CIDR, numeric, IOC…); **threshold**, **distinct-count** and **ordered-sequence** correlation; per-entity suppression; severity levels and MITRE ATT&CK mapping. **60 built-in rules**: 34 cross-platform/Linux, 23 Windows and 3 for Kavach EDR alerts (brute force, password spraying, Kerberoasting, compromise after brute force, privilege escalation, persistence, credential dumping, suspicious PowerShell, LOLBins, ransomware precursors, log clearing, FIM, port scans, web attacks, boundary breaches, threat intel, agent tampering). |
 | **Threat intel** | Offline IOC store (IP/CIDR, domain with subdomain match, file hash, URL) fed by signed bundles. |
 | **Analyst console** | Dashboard, alert queue with filters, alert detail with raw log and normalised event, triage workflow, notes, cases, agent fleet, rule catalogue with a **live rule tester**, administration and audit log. Served by the server itself; no internet needed. |
 | **API** | REST API (`/api/v1`) with JWT sessions and role-based access (viewer / analyst / admin), full audit trail, Prometheus `/metrics`, OpenAPI schema. |
@@ -47,7 +47,7 @@ flowchart LR
   BUN[Signed offline bundle<br/>rules · intel · packages] -. "USB / data diode" .-> API
 ```
 
-Read more: [architecture](docs/architecture.md) · [Windows](docs/windows.md) · [rule language](docs/rules.md) ·
+Read more: [architecture](docs/architecture.md) · [Windows](docs/windows.md) · [Kavach EDR](docs/kavach.md) · [rule language](docs/rules.md) ·
 [air-gap operations](docs/airgap.md) · [operations runbook](docs/operations.md) · [security](SECURITY.md)
 
 ## Quick start (single host, 5 minutes)
@@ -84,7 +84,7 @@ Windows endpoints (elevated PowerShell, offline; see [docs/windows.md](docs/wind
 ### Try detection without deploying anything
 
 ```bash
-defsiem rules validate                                   # list the 57 built-in rules
+defsiem rules validate                                   # list the 60 built-in rules
 defsiem rules test --logs /var/log/secure                # replay a log file through every rule
 defsiem decode < sample.log                              # see the normalised events
 ```

@@ -1,0 +1,46 @@
+# DefSIEM built-in rules: Kavach EDR alerts forwarded over syslog.
+# Kavach has already judged these, so its level decides the severity: 15 critical,
+# 12-14 high, 8-11 medium. Lower levels are stored and searchable, not alerted.
+# The technique on each alert is the one Kavach reported; the one here is the fallback.
+- id: DS-EDR-9001
+  name: Kavach EDR critical detection
+  description: The endpoint agent reported an attack at its highest level.
+  level: 14
+  groups: [edr, kavach]
+  mitre: {tactics: [TA0002], techniques: [T1204]}
+  mitre_from_event: true
+  summary: "{kavach.rule.description} on {host.hostname}"
+  match:
+    all:
+      - {field: event.module, equals: kavach}
+      - {field: kavach.rule.level, gte: 15}
+
+- id: DS-EDR-9002
+  name: Kavach EDR high-severity detection
+  description: The endpoint agent reported malware, an exploit or attacker behaviour.
+  level: 11
+  groups: [edr, kavach]
+  mitre: {tactics: [TA0002], techniques: [T1204]}
+  mitre_from_event: true
+  summary: "{kavach.rule.description} on {host.hostname}"
+  match:
+    all:
+      - {field: event.module, equals: kavach}
+      - {field: kavach.rule.level, gte: 12}
+      - {field: kavach.rule.level, lt: 15}
+
+- id: DS-EDR-9003
+  name: Kavach EDR suspicious activity
+  description: The endpoint agent reported activity that needs a look. One alert per rule, host and user every 10 minutes.
+  level: 8
+  groups: [edr, kavach]
+  mitre: {tactics: [TA0002], techniques: [T1204]}
+  mitre_from_event: true
+  summary: "{kavach.rule.description} on {host.hostname}"
+  suppress: 10m
+  suppress_by: [kavach.rule.id, host.hostname, user.name]
+  match:
+    all:
+      - {field: event.module, equals: kavach}
+      - {field: kavach.rule.level, gte: 8}
+      - {field: kavach.rule.level, lt: 12}

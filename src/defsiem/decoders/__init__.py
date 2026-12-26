@@ -1,7 +1,7 @@
 """Decoder pipeline: raw line + context -> normalised DefSIEM event.
 
 Order: Windows event XML -> JSON lines -> web access log -> syslog header -> program decoder
-(sshd, sudo, accounts, netfilter...) -> generic key=value (firewalls, appliances).
+(Kavach EDR, sshd, sudo, accounts, netfilter...) -> generic key=value (firewalls, appliances).
 Pre-structured agent events (FIM, inventory) pass through untouched.
 """
 from __future__ import annotations
@@ -13,7 +13,7 @@ from urllib.parse import unquote_plus
 from typing import Any, Dict, Optional
 
 from ..schema import Event, iso_ts, new_id, parse_ts, set_field
-from . import linux, syslog, windows
+from . import kavach, linux, syslog, windows
 
 _WEB = re.compile(
     r'^(?P<ip>[0-9a-fA-F:.]+) \S+ (?P<user>\S+) \[(?P<ts>[^\]]+)\] '
@@ -130,7 +130,7 @@ def decode(raw: str, context: Optional[Dict[str, Any]] = None) -> Event:
             set_field(ev, "log.syslog", hdr["syslog"])
     ev["message"] = message
 
-    fields = linux.decode(program, message)
+    fields = (kavach.decode(program, message) if hdr else None) or linux.decode(program, message)
     if fields:
         _apply(ev, fields)
         return ev

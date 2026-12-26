@@ -88,6 +88,15 @@ class Engine:
         self._cooldown.pop(key, None)
         return False
 
+    @staticmethod
+    def _mitre(rule: Rule, event: Event) -> Dict[str, List[str]]:
+        """The rule's ATT&CK mapping, or the sender's own when the rule asks for that."""
+        techniques = get_field(event, "threat.technique.id") if rule.mitre_from_event else None
+        if not isinstance(techniques, list) or not techniques:
+            return rule.mitre
+        tactics = get_field(event, "threat.tactic.id")
+        return {"tactics": tactics if isinstance(tactics, list) else [], "techniques": techniques}
+
     def _alert(self, rule: Rule, event: Event, ctx: Dict[str, Any], correlation: Optional[dict]) -> Event:
         alert: Event = {
             "@timestamp": iso_ts(),
@@ -96,7 +105,8 @@ class Engine:
             "kind": "alert",
             "site": self.site,
             "status": "new",
-            "rule": {**rule.meta(), "summary": field_template(rule.summary, event) if rule.summary else rule.name},
+            "rule": {**rule.meta(), "mitre": self._mitre(rule, event),
+                     "summary": field_template(rule.summary, event) if rule.summary else rule.name},
             "full_log": get_field(event, "event.original", ""),
             "event_time": event.get("@timestamp"),
             "data": event,

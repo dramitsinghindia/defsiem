@@ -8,7 +8,7 @@
 | Server | `src/defsiem/server/` | Listeners, pipeline, detection, store, REST API and console |
 | Decoders | `src/defsiem/decoders/` | Raw text / Windows event XML → normalised event |
 | Engine | `src/defsiem/engine/` | Rule compiler and correlation state machine |
-| Rules | `src/defsiem/rules/*.yml` | Built-in detection content (57 rules, 23 of them Windows) |
+| Rules | `src/defsiem/rules/*.yml` | Built-in detection content (60 rules, 23 of them Windows) |
 | Intel | `src/defsiem/intel.py` | Offline IOC store |
 | Air-gap | `src/defsiem/airgap.py` | Signed bundle create / verify / apply |
 | PKI | `src/defsiem/pki.py` | CA, server and agent certificate issuance |

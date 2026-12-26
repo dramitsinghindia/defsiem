@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **Kavach EDR alerts raise DefSIEM alerts.** They were stored as plain text and never alerted. A decoder
+  reads the forwarded JSON (host, user, process, hashes, addresses, ATT&CK technique) and three rules
+  (`DS-EDR-9001` to `9003`) keep Kavach's own severity. See [docs/kavach.md](docs/kavach.md).
+- **Syslog over TLS** (`listen.syslog_tls`, off by default), which is the only way Kavach forwards.
+- Rule key `mitre_from_event`: the alert carries the technique the sending product reported.
+
 ### Security
 - Login and agent-enrollment throttling is stored in SQLite, so lockouts survive restarts and are
   shared between processes; logins for unknown accounts do the same password-hashing work as real

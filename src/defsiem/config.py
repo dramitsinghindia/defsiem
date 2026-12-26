@@ -27,6 +27,7 @@ SERVER_DEFAULTS: Config = {
         "api": "0.0.0.0:8443",
         "syslog_udp": "0.0.0.0:5514",
         "syslog_tcp": "0.0.0.0:5514",
+        "syslog_tls": "",
     },
     "tls": {
         # Empty paths mean "<data_dir>/pki/<name>"; created on first start.

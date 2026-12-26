@@ -45,6 +45,11 @@ If the field holds a list, a leaf matches when any element matches.
 
 Add `nocase: true` to a leaf for case-insensitive string operators.
 
+## ATT&CK mapping from the event
+
+A product that already mapped its alert puts the ids in `threat.technique.id` and `threat.tactic.id`. With
+`mitre_from_event: true` the alert carries those, and the rule's own `mitre` is used when there are none.
+
 ## Correlation
 
 **Threshold.** Fires when `count` matching events arrive within `within`, separately for each value of
