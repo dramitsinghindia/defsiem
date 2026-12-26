@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-26
+
 ### Added
 - **Kavach EDR alerts raise DefSIEM alerts.** They were stored as plain text and never alerted. A decoder
   reads the forwarded JSON (host, user, process, hashes, addresses, ATT&CK technique) and three rules
@@ -29,6 +31,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 - Malformed BSD syslog timestamps no longer drop the record; 29 February rolls back safely.
+- Checking a user against an unknown role denied access instead of raising an error.
 
 ## [1.1.0] - 2026-12-24
 

@@ -30,6 +30,6 @@ ENV PATH=/opt/defsiem/bin:$PATH \
     PYTHONUNBUFFERED=1 \
     DEFSIEM_LOG_FORMAT=json
 USER 10001:10001
-EXPOSE 1514 1515 5514 5514/udp 8443
+EXPOSE 1514 1515 5514 5514/udp 6514 8443
 ENTRYPOINT ["defsiem"]
 CMD ["server", "run", "-c", "/etc/defsiem/server.yml"]

@@ -72,8 +72,8 @@ an embedded CPython runtime, so **nothing needs to be installed on the endpoint 
 
 ```powershell
 # On the endpoint, in an elevated PowerShell:
-Expand-Archive defsiem-agent-1.1.0-windows-amd64.zip -DestinationPath C:\Temp
-cd C:\Temp\defsiem-agent-1.1.0-windows-amd64
+Expand-Archive defsiem-agent-1.2.0-windows-amd64.zip -DestinationPath C:\Temp
+cd C:\Temp\defsiem-agent-1.2.0-windows-amd64
 .\install.ps1 -Server siem.corp.local -CaCert \\fileserver\defsiem\ca.pem -TokenFile .\token.txt
 ```
 
